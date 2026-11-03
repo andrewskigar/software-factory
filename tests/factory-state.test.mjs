@@ -371,3 +371,167 @@ test('Slice 7: Guardrails — circular dependency detection, unchecked criteria 
   assert.match(halted.blocked_reason, /max_review_rounds=1/);
 });
 
+test('Slice 8: setupFactory detects language and language_reference across PHP, TypeScript, Python, Go, and Rust', (t) => {
+  // 1. PHP repository (composer.json)
+  const phpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'factory-php-'));
+  t.after(() => fs.rmSync(phpRepo, { recursive: true, force: true }));
+  fs.writeFileSync(
+    path.join(phpRepo, 'composer.json'),
+    JSON.stringify({
+      name: 'acme/app',
+      scripts: {
+        test: 'phpunit',
+        phpstan: 'phpstan analyse --level=9',
+        pint: 'pint --test',
+      },
+    })
+  );
+  const phpCfg = setupFactory(phpRepo, {});
+  assert.equal(phpCfg.language, 'php');
+  assert.equal(phpCfg.language_reference, '.agents/skills/factory/references/languages/php.md');
+  assert.equal(phpCfg.test_cmd, 'composer test');
+  assert.equal(phpCfg.typecheck_cmd, 'composer phpstan');
+  assert.equal(phpCfg.lint_cmd, 'composer pint');
+
+  // 2. PHP repository without custom composer scripts falls back to vendor/bin defaults
+  const phpDefaultRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'factory-php-def-'));
+  t.after(() => fs.rmSync(phpDefaultRepo, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(phpDefaultRepo, 'composer.json'), JSON.stringify({ name: 'acme/bare' }));
+  const phpDefCfg = setupFactory(phpDefaultRepo, {});
+  assert.equal(phpDefCfg.language, 'php');
+  assert.equal(phpDefCfg.test_cmd, 'vendor/bin/phpunit');
+  assert.equal(phpDefCfg.typecheck_cmd, 'vendor/bin/phpstan analyse --level=9');
+  assert.equal(phpDefCfg.lint_cmd, 'vendor/bin/pint --test');
+
+  // 3. TypeScript repository (package.json + tsconfig.json)
+  const tsRepo = makeTempRepo();
+  t.after(() => fs.rmSync(tsRepo, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(tsRepo, 'tsconfig.json'), '{}');
+  const tsCfg = setupFactory(tsRepo, {});
+  assert.equal(tsCfg.language, 'typescript');
+  assert.equal(
+    tsCfg.language_reference,
+    '.agents/skills/factory/references/languages/typescript-javascript.md'
+  );
+
+  // 4. Python repository (pyproject.toml)
+  const pyRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'factory-py-'));
+  t.after(() => fs.rmSync(pyRepo, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(pyRepo, 'pyproject.toml'), '[project]\nname = "app"\n');
+  const pyCfg = setupFactory(pyRepo, {});
+  assert.equal(pyCfg.language, 'python');
+  assert.equal(pyCfg.language_reference, '.agents/skills/factory/references/languages/python.md');
+  assert.equal(pyCfg.test_cmd, 'pytest');
+  assert.equal(pyCfg.typecheck_cmd, 'mypy .');
+  assert.equal(pyCfg.lint_cmd, 'ruff check .');
+
+  // 5. Go repository (go.mod)
+  const goRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'factory-go-'));
+  t.after(() => fs.rmSync(goRepo, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(goRepo, 'go.mod'), 'module example.com/app\ngo 1.22\n');
+  const goCfg = setupFactory(goRepo, {});
+  assert.equal(goCfg.language, 'go');
+  assert.equal(goCfg.language_reference, '.agents/skills/factory/references/languages/go.md');
+  assert.equal(goCfg.test_cmd, 'go test ./...');
+  assert.equal(goCfg.typecheck_cmd, 'go vet ./...');
+
+  // 6. Rust repository (Cargo.toml)
+  const rsRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'factory-rs-'));
+  t.after(() => fs.rmSync(rsRepo, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(rsRepo, 'Cargo.toml'), '[package]\nname = "app"\nversion = "0.1.0"\n');
+  const rsCfg = setupFactory(rsRepo, {});
+  assert.equal(rsCfg.language, 'rust');
+  assert.equal(rsCfg.language_reference, '.agents/skills/factory/references/languages/rust.md');
+  assert.equal(rsCfg.test_cmd, 'cargo test');
+  assert.equal(rsCfg.typecheck_cmd, 'cargo check');
+  assert.equal(rsCfg.lint_cmd, 'cargo clippy');
+});
+
+test('Slice 9: installFactory installs sub-agents for both Google Antigravity (.agents/agents/) and Claude Code (.claude/agents/)', (t) => {
+  const targetRepo = makeTempRepo();
+  t.after(() => fs.rmSync(targetRepo, { recursive: true, force: true }));
+
+  const sourceRoot = path.resolve(import.meta.dirname, '..');
+  const result = installFactory({
+    sourceRoot,
+    targetDir: targetRepo,
+    initConfig: true,
+  });
+
+  const expectedSubagents = [
+    'triage-investigator',
+    'spec-architect',
+    'interface-explorer',
+    'slice-builder',
+    'standards-reviewer',
+    'spec-reviewer',
+    'pr-publisher',
+  ];
+
+  for (const agentName of expectedSubagents) {
+    assert.ok(
+      fs.existsSync(path.join(targetRepo, '.agents', 'agents', agentName, 'agent.md')),
+      `Missing Antigravity subagent: ${agentName}`
+    );
+    assert.ok(
+      fs.existsSync(path.join(targetRepo, '.claude', 'agents', `${agentName}.md`)),
+      `Missing Claude Code subagent: ${agentName}`
+    );
+  }
+
+  assert.ok(fs.existsSync(path.join(targetRepo, '.claude', 'commands', 'factory.md')));
+  assert.equal(result.installedAntigravityAgentsPath, path.join(targetRepo, '.agents', 'agents'));
+  assert.equal(result.installedClaudeAgentsPath, path.join(targetRepo, '.claude', 'agents'));
+
+  const expectedLangPacks = [
+    'php.md',
+    'typescript-javascript.md',
+    'python.md',
+    'go.md',
+    'rust.md',
+  ];
+  for (const pack of expectedLangPacks) {
+    assert.ok(
+      fs.existsSync(
+        path.join(targetRepo, '.agents', 'skills', 'factory', 'references', 'languages', pack)
+      ),
+      `Missing language pack: ${pack}`
+    );
+  }
+});
+
+test('Slice 10: slice-builder and language packs enforce Universal SDLC Craftsmanship and Modern PHP 8.4+ standards', () => {
+  const sourceRoot = path.resolve(import.meta.dirname, '..');
+  const sliceBuilderPaths = [
+    path.join(sourceRoot, '.agents', 'skills', 'factory', 'references', 'slice-builder.md'),
+    path.join(sourceRoot, '.agents', 'agents', 'slice-builder', 'agent.md'),
+    path.join(sourceRoot, '.claude', 'agents', 'slice-builder.md'),
+  ];
+
+  for (const p of sliceBuilderPaths) {
+    const content = fs.readFileSync(p, 'utf8');
+    assert.match(content, /Rule of Three/i);
+    assert.match(content, /Law of Demeter/i);
+    assert.match(content, /Functional Cohesion/i);
+    assert.match(content, /Data Coupling/i);
+    assert.match(content, /Stamp Coupling/i);
+    assert.match(content, /Control Coupling/i);
+    assert.match(content, /Singleton/i);
+    assert.match(content, /guard clauses/i);
+    assert.match(content, /Asymmetric Visibility/i);
+  }
+
+  const phpPack = fs.readFileSync(
+    path.join(sourceRoot, '.agents', 'skills', 'factory', 'references', 'languages', 'php.md'),
+    'utf8'
+  );
+  assert.match(phpPack, /declare\(strict_types=1\);/);
+  assert.match(phpPack, /PHPStan/i);
+  assert.match(phpPack, /Level 9/i);
+  assert.match(phpPack, /PER-CS/i);
+  assert.match(phpPack, /Asymmetric Visibility/i);
+  assert.match(phpPack, /Property Hooks/i);
+  assert.match(phpPack, /Backed Enums/i);
+});
+
+

@@ -1,5 +1,7 @@
 {
   "version": 1,
+  "language": "javascript",
+  "language_reference": ".agents/skills/factory/references/languages/typescript-javascript.md",
   "test_cmd": "npm test",
   "typecheck_cmd": null,
   "lint_cmd": null,
@@ -7,5 +9,5 @@
   "base_branch": "main",
   "default_mode": "interactive",
   "max_review_rounds": 3,
-  "updated_at": "2026-10-25T19:37:00.915Z"
+  "updated_at": "2026-11-03T19:20:12.779Z"
 }

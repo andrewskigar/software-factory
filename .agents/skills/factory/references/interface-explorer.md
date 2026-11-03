@@ -2,13 +2,12 @@
 
 Used by `spec-architect` when a new module or major interface redesign warrants exploring radically different shapes before committing to one.
 
-## Sub-Agent Definition (`define_subagent`)
+## Sub-Agent Registration (Antigravity & Claude Code)
 
 - **`Name`**: `interface-explorer`
 - **`Description`**: Read-only architectural explorer that designs a deep module interface under a specific constraint (Minimal Surface, Maximum Flexibility, or Caller Ergonomics).
-- **`EnableWriteTools`**: `false` (read-only; returns markdown analysis to `spec-architect`)
-- **`EnableSubagentTools`**: `false`
-- **`EnableMCPTools`**: `false`
+- **Google Antigravity**: Pre-defined at `.agents/agents/interface-explorer/agent.md` (or via `define_subagent` with `EnableWriteTools: false`, `EnableSubagentTools: false`, `EnableMCPTools: false`) and spawned via `invoke_subagent`.
+- **Claude Code**: Pre-defined at `.claude/agents/interface-explorer.md` (`tools: Read, Grep, Glob`) and spawned via the `Task` / `Agent` tool (`subagent_type: "interface-explorer"`).
 
 ## Spawning Pattern (3x Parallel)
 
@@ -24,9 +23,9 @@ Spawn 3 instances of `interface-explorer` in parallel, giving each the problem c
 ## Required Output from Each Explorer
 
 Each `interface-explorer` returns a concise brief (under 350 words):
-1. **Proposed Interface**: Type signatures, parameters, return values, invariants, and error modes.
-2. **Caller & Test Usage Sketch**: 5–10 lines showing how a caller and a seam test invoke it.
+1. **Proposed Interface**: Type signatures, parameters, return values, invariants, and error modes (strictly using Data Coupling, immutable DTOs/Enums, and zero boolean control flags).
+2. **Caller & Test Usage Sketch**: 5–10 lines showing how a caller and a seam test invoke it without Law of Demeter train wrecks.
 3. **What Sits Behind the Seam**: Complexity hidden inside the implementation.
-4. **Trade-offs**: Where **depth** (leverage) and **locality** are strongest vs. thin.
+4. **Trade-offs**: Where **depth** (leverage), **functional cohesion**, and **locality** are strongest vs. thin.
 
 `spec-architect` saves the comparison in `.factory/runs/<run-id>/research/design-it-twice.md` and records the chosen interface in `02-spec.md`.

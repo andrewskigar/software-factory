@@ -2,10 +2,11 @@
 name: factory
 description: >-
   Orchestrate an end-to-end AI Software Factory run from raw problem or issue triage
-  through spec & seam design, tracer-bullet TDD implementation, parallel two-axis code
-  review, and final Pull Request using filesystem state (.factory/runs/) and isolated
-  sub-agents. Use when the user invokes /factory, asks to run the software factory on a
-  bug or feature, or wants to check or resume a factory run.
+  through spec & seam design, tracer-bullet TDD implementation with strict SDLC
+  craftsmanship, parallel two-axis code review, and final Pull Request using filesystem
+  state (.factory/runs/) and isolated sub-agents across Google Antigravity and Claude Code.
+  Use when the user invokes /factory, asks to run the software factory on a bug or feature,
+  or wants to check or resume a factory run.
 ---
 
 # AI Software Factory Orchestrator
@@ -16,7 +17,7 @@ You are the **Orchestrator** of the Software Factory. Your role is to drive a pr
 
 1. **Delegate the legwork to sub-agents.** Keep production source code reading, test writing, and diff reviewing inside the stage sub-agents. Your job is reading `.factory/runs/<run-id>/PROGRESS.md`, running `factory-state.mjs`, dispatching the stage sub-agent, and handling Human-in-the-Loop (`WAITING_FOR_HUMAN`) checkpoints.
 2. **The filesystem is the single source of truth.** Every stage reads its input from `.factory/runs/<run-id>/` and writes its output artifact there. Advance stages strictly through `node .agents/skills/factory/scripts/factory-state.mjs advance <run-id>`, which validates each stage gate in code.
-3. **Progressive disclosure.** Load only the `references/<stage>.md` file named by `next_action.reference` for the active stage.
+3. **Progressive disclosure.** Load only the `references/<stage>.md` file named by `next_action.reference` for the active stage; sub-agents load the repository's `language_reference` pack on demand.
 
 ---
 
@@ -24,7 +25,7 @@ You are the **Orchestrator** of the Software Factory. Your role is to drive a pr
 
 Interpret the user's request and pick the matching entry point:
 
-- **`/factory setup`** → Run `node .agents/skills/factory/scripts/factory-state.mjs setup`, show the detected `.factory/config.json` (test, typecheck, lint commands, issue tracker, base branch), and confirm with the user.
+- **`/factory setup`** → Run `node .agents/skills/factory/scripts/factory-state.mjs setup`, show the detected `.factory/config.json` (`language`, `language_reference`, `test_cmd`, `typecheck_cmd`, `lint_cmd`, `tracker`, `base_branch`), and confirm with the user.
 - **`/factory status`** or **`/factory list`** → Run `node .agents/skills/factory/scripts/factory-state.mjs list` (or `status <run-id>`) and present the pipeline progress table from `PROGRESS.md`.
 - **`/factory resume [<run-id>]`** → Run `node .agents/skills/factory/scripts/factory-state.mjs status <run-id>` (defaults to `latest`), read `.factory/runs/<run-id>/PROGRESS.md`, and execute `next_action` in the Orchestration Loop below.
 - **`/factory [--afk] <problem description or #issue>`** → Initialize a new run:
@@ -35,18 +36,21 @@ Interpret the user's request and pick the matching entry point:
 
 ---
 
-## Sub-Agent Roster & Registration
+## Sub-Agent Roster & Cross-Harness Dispatch
 
-Before invoking a custom sub-agent for the first time in a conversation, register its type with `define_subagent` using the exact configuration below (or use the built-in `research` agent for `domain-researcher`):
+All stage sub-agents are pre-packaged for both **Google Antigravity** (`.agents/agents/<TypeName>/agent.md`) and **Claude Code** (`.claude/agents/<TypeName>.md`):
+
+- **In Google Antigravity**: Spawn via `invoke_subagent` (`TypeName: "<TypeName>"`). If a sub-agent is not yet registered in the current session, register it first with `define_subagent` using the table below.
+- **In Claude Code**: Spawn via the `Task` / `Agent` tool (`subagent_type: "<TypeName>"`), passing the stage prompt and run directory `.factory/runs/<run-id>/`.
 
 | `TypeName` | `EnableWriteTools` | `EnableSubagentTools` | `EnableMCPTools` | Purpose |
 | :--- | :--- | :--- | :--- | :--- |
 | **`triage-investigator`** | `true` *(writes `.factory/` & runs repro)* | `true` *(can spawn `research`)* | `true` | Reproduces bugs, checks redundancy & `.out-of-scope/`, writes `01-brief.md`. |
 | **`spec-architect`** | `true` *(writes `.factory/`, `CONTEXT.md`, `docs/adr/`)* | `true` *(can spawn `interface-explorer`)* | `true` | Selects highest test **seam**, writes `02-spec.md`, slices **tracer-bullet tickets**. |
 | **`interface-explorer`** | `false` *(read-only)* | `false` | `false` | Runs 3x in parallel during *Design It Twice* to propose contrasting deep module interfaces. |
-| **`slice-builder`** | `true` *(full code & test write)* | `false` | `true` | Fresh instance per ticket. Executes **Red → Green TDD** at the agreed seam and commits. |
-| **`standards-reviewer`** | `false` *(read-only)* | `false` | `false` | Parallel review axis 1: repo standards, module depth, Fowler code smells. |
-| **`spec-reviewer`** | `false` *(read-only)* | `false` | `false` | Parallel review axis 2: spec & ticket acceptance criteria, scope creep, test validity. |
+| **`slice-builder`** | `true` *(full code & test write)* | `false` | `true` | Fresh instance per ticket. Executes **Red → Green TDD** at the agreed seam with strict SDLC craftsmanship & language idioms, and commits. |
+| **`standards-reviewer`** | `false` *(read-only; writes report only)* | `false` | `false` | Parallel review axis 1: repo standards, SDLC craftsmanship, language idioms, module depth, Fowler code smells. |
+| **`spec-reviewer`** | `false` *(read-only; writes report only)* | `false` | `false` | Parallel review axis 2: spec & ticket acceptance criteria, scope creep, test validity. |
 | **`pr-publisher`** | `true` *(git, `gh`/`glab`, `.factory/`)* | `false` | `true` | Pushes branch, creates/updates PR with scorecard, writes `05-pr.md`. |
 
 ---
@@ -67,7 +71,7 @@ Inspect `next_action` in the JSON output:
 
 - **`SPAWN_SUBAGENT`** (`triage-investigator`, `spec-architect`, or `pr-publisher`):
   1. Read the disclosed reference file in `next_action.reference` (e.g. [triage-investigator.md](references/triage-investigator.md), [spec-architect.md](references/spec-architect.md), or [pr-publisher.md](references/pr-publisher.md)).
-  2. Define the sub-agent via `define_subagent` (if not yet defined in this session) and launch it via `invoke_subagent`, passing the run directory path `.factory/runs/<run-id>/` and `.factory/config.json`.
+  2. Launch the sub-agent (`invoke_subagent` in Antigravity, defining via `define_subagent` if needed; `Task`/`Agent` tool in Claude Code), passing the run directory path `.factory/runs/<run-id>/` and `.factory/config.json`.
   3. When the sub-agent completes, run `node .agents/skills/factory/scripts/factory-state.mjs advance <run-id>`.
 
 - **`CLAIM_AND_SPAWN_SLICE_BUILDER`** (Stage `IMPLEMENT`):
@@ -76,8 +80,8 @@ Inspect `next_action` in the JSON output:
      ```bash
      node .agents/skills/factory/scripts/factory-state.mjs claim-ticket <run-id> <ticket-id>
      ```
-     *(Optional parallel frontier: if `next_action.parallel_candidates` lists multiple independent tickets that touch disjoint files, you may claim and spawn `slice-builder` instances in parallel using `Workspace: "share"`).*
-  3. Spawn a **fresh** `slice-builder` sub-agent via `invoke_subagent` scoped strictly to that single ticket (`tickets/<ticket-file>`).
+     *(Optional parallel frontier: if `next_action.parallel_candidates` lists multiple independent tickets that touch disjoint files, you may claim and spawn `slice-builder` instances in parallel using `Workspace: "share"` in Antigravity or parallel `Task` calls in Claude Code).*
+  3. Spawn a **fresh** `slice-builder` sub-agent scoped strictly to that single ticket (`tickets/<ticket-file>`).
   4. When `slice-builder` reports completion, verify and mark the ticket done:
      ```bash
      node .agents/skills/factory/scripts/factory-state.mjs complete-ticket <run-id> <ticket-id> --check-all --commit <sha> --verification "<RED->GREEN summary>"
@@ -104,11 +108,19 @@ Inspect `next_action` in the JSON output:
 
 ---
 
-## Disclosed Stage Reference Files
+## Disclosed Stage & Language Reference Files
 
+### Stage References
 - Stage 1 (`TRIAGE`): [references/triage-investigator.md](references/triage-investigator.md)
 - Stage 2 (`SPEC` & Tickets): [references/spec-architect.md](references/spec-architect.md)
 - Stage 2 Specialist (*Design It Twice*): [references/interface-explorer.md](references/interface-explorer.md)
-- Stage 3 (`IMPLEMENT` TDD Slice): [references/slice-builder.md](references/slice-builder.md)
+- Stage 3 (`IMPLEMENT` TDD Slice & Universal SDLC Craftsmanship): [references/slice-builder.md](references/slice-builder.md)
 - Stage 4 (`REVIEW` Two-Axis): [references/reviewers.md](references/reviewers.md)
 - Stage 5 (`PR` Publisher): [references/pr-publisher.md](references/pr-publisher.md)
+
+### Disclosed Language Craftsmanship Packs (Loaded by `slice-builder` & `standards-reviewer`)
+- PHP (8.4+ / PER-CS 3.0 / PHPStan Level 9): [references/languages/php.md](references/languages/php.md)
+- TypeScript / JavaScript (Strict TS / ESNext): [references/languages/typescript-javascript.md](references/languages/typescript-javascript.md)
+- Python (3.12+ / Strict Mypy & Ruff): [references/languages/python.md](references/languages/python.md)
+- Go (1.22+ / Staticcheck & Idiomatic Go): [references/languages/go.md](references/languages/go.md)
+- Rust (Edition 2024 / Clippy Pedantic & ADTs): [references/languages/rust.md](references/languages/rust.md)

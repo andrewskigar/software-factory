@@ -1,12 +1,11 @@
 # Stage 1 Sub-Agent: `triage-investigator`
 
-## Sub-Agent Definition (`define_subagent`)
+## Sub-Agent Registration (Antigravity & Claude Code)
 
 - **`Name`**: `triage-investigator`
 - **`Description`**: Investigates raw problem statements or issues, verifies reproduction, checks domain redundancy and `.out-of-scope/`, and writes a durable `01-brief.md` Agent Brief.
-- **`EnableWriteTools`**: `true` (restricted by prompt to `.factory/runs/<run-id>/` and running non-destructive reproduction/test commands)
-- **`EnableSubagentTools`**: `true` (may invoke `research` for external documentation)
-- **`EnableMCPTools`**: `true`
+- **Google Antigravity**: Pre-defined at `.agents/agents/triage-investigator/agent.md` (or via `define_subagent` with `EnableWriteTools: true`, `EnableSubagentTools: true`, `EnableMCPTools: true`) and spawned via `invoke_subagent`.
+- **Claude Code**: Pre-defined at `.claude/agents/triage-investigator.md` and spawned via the `Task` / `Agent` tool (`subagent_type: "triage-investigator"`).
 
 ## System Prompt for `triage-investigator`
 
@@ -27,7 +26,7 @@ Do NOT write production code or fix the issue.
    - Search the codebase by domain concept to check if the requested behavior already exists.
    - **For a bug**: Attempt to reproduce it using the project's test runner or CLI (`test_cmd` in `.factory/config.json`), or trace the exact code path where the invariant breaks. Record the exact command and observed output.
    - **For an enhancement**: Identify the existing modules, interfaces, and seams that surround the requested capability.
-   - If external API or library facts are needed, spawn the `research` sub-agent and save findings to `.factory/runs/<run-id>/research/<topic>.md`.
+   - If external API or library facts are needed, spawn the `research` sub-agent (or read local docs) and save findings to `.factory/runs/<run-id>/research/<topic>.md`.
 
 3. **Determine Triage Status**:
    - `ready-for-agent`: The problem is verified and clear enough to design a spec and test seams. (In `afk` mode, resolve minor ambiguities by choosing the simplest convention-matching option and documenting the assumption).

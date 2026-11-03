@@ -30,8 +30,22 @@ export function slugify(text) {
     .slice(0, 48) || 'run';
 }
 
+export const LANGUAGE_PACK_MAP = {
+  php: '.agents/skills/factory/references/languages/php.md',
+  typescript: '.agents/skills/factory/references/languages/typescript-javascript.md',
+  javascript: '.agents/skills/factory/references/languages/typescript-javascript.md',
+  ts: '.agents/skills/factory/references/languages/typescript-javascript.md',
+  js: '.agents/skills/factory/references/languages/typescript-javascript.md',
+  python: '.agents/skills/factory/references/languages/python.md',
+  py: '.agents/skills/factory/references/languages/python.md',
+  go: '.agents/skills/factory/references/languages/go.md',
+  golang: '.agents/skills/factory/references/languages/go.md',
+  rust: '.agents/skills/factory/references/languages/rust.md',
+  rs: '.agents/skills/factory/references/languages/rust.md',
+};
+
 /**
- * Auto-detect project commands and issue tracker and write .factory/config.json.
+ * Auto-detect project language, commands, and issue tracker and write .factory/config.json.
  */
 export function setupFactory(rootDir, options = {}) {
   const factoryDir = path.join(rootDir, '.factory');
@@ -43,15 +57,50 @@ export function setupFactory(rootDir, options = {}) {
     ? JSON.parse(fs.readFileSync(configPath, 'utf8'))
     : {};
 
+  let language = options.language ? String(options.language).toLowerCase() : existing.language ?? null;
   let testCmd = options.testCmd ?? existing.test_cmd ?? null;
   let typecheckCmd = options.typecheckCmd ?? existing.typecheck_cmd ?? null;
   let lintCmd = options.lintCmd ?? existing.lint_cmd ?? null;
 
+  const composerPath = path.join(rootDir, 'composer.json');
   const pkgPath = path.join(rootDir, 'package.json');
-  if (fs.existsSync(pkgPath)) {
+
+  if (fs.existsSync(composerPath)) {
+    if (!language) language = 'php';
+    try {
+      const composer = JSON.parse(fs.readFileSync(composerPath, 'utf8'));
+      const scripts = composer.scripts || {};
+      if (!testCmd) {
+        testCmd = scripts.test ? 'composer test' : 'vendor/bin/phpunit';
+      }
+      if (!typecheckCmd) {
+        if (scripts.phpstan) typecheckCmd = 'composer phpstan';
+        else if (scripts.stan) typecheckCmd = 'composer stan';
+        else if (scripts.psalm) typecheckCmd = 'composer psalm';
+        else typecheckCmd = 'vendor/bin/phpstan analyse --level=9';
+      }
+      if (!lintCmd) {
+        if (scripts.lint) lintCmd = 'composer lint';
+        else if (scripts.cs) lintCmd = 'composer cs';
+        else if (scripts.pint) lintCmd = 'composer pint';
+        else lintCmd = 'vendor/bin/pint --test';
+      }
+    } catch {
+      if (!testCmd) testCmd = 'vendor/bin/phpunit';
+      if (!typecheckCmd) typecheckCmd = 'vendor/bin/phpstan analyse --level=9';
+      if (!lintCmd) lintCmd = 'vendor/bin/pint --test';
+    }
+  } else if (fs.existsSync(pkgPath)) {
     try {
       const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
       const scripts = pkg.scripts || {};
+      const deps = { ...(pkg.dependencies || {}), ...(pkg.devDependencies || {}) };
+      if (!language) {
+        language =
+          fs.existsSync(path.join(rootDir, 'tsconfig.json')) || Boolean(deps.typescript)
+            ? 'typescript'
+            : 'javascript';
+      }
       const runner = fs.existsSync(path.join(rootDir, 'pnpm-lock.yaml'))
         ? 'pnpm'
         : fs.existsSync(path.join(rootDir, 'bun.lockb')) || fs.existsSync(path.join(rootDir, 'bun.lock'))
@@ -64,20 +113,32 @@ export function setupFactory(rootDir, options = {}) {
       }
       if (!lintCmd && scripts.lint) lintCmd = `${runner} run lint`;
     } catch {
-      // ignore malformed package.json
+      if (!language) language = 'javascript';
     }
   } else if (fs.existsSync(path.join(rootDir, 'Cargo.toml'))) {
+    if (!language) language = 'rust';
     if (!testCmd) testCmd = 'cargo test';
     if (!typecheckCmd) typecheckCmd = 'cargo check';
     if (!lintCmd) lintCmd = 'cargo clippy';
-  } else if (fs.existsSync(path.join(rootDir, 'pyproject.toml'))) {
+  } else if (
+    fs.existsSync(path.join(rootDir, 'pyproject.toml')) ||
+    fs.existsSync(path.join(rootDir, 'requirements.txt'))
+  ) {
+    if (!language) language = 'python';
     if (!testCmd) testCmd = 'pytest';
     if (!typecheckCmd) typecheckCmd = 'mypy .';
     if (!lintCmd) lintCmd = 'ruff check .';
   } else if (fs.existsSync(path.join(rootDir, 'go.mod'))) {
+    if (!language) language = 'go';
     if (!testCmd) testCmd = 'go test ./...';
     if (!typecheckCmd) typecheckCmd = 'go vet ./...';
   }
+
+  if (!language) {
+    language = 'generic';
+  }
+  const languageReference =
+    options.languageReference ?? LANGUAGE_PACK_MAP[language] ?? existing.language_reference ?? null;
 
   // Detect issue tracker from docs/agents/issue-tracker.md or git remote
   let tracker = options.tracker ?? existing.tracker ?? null;
@@ -104,6 +165,8 @@ export function setupFactory(rootDir, options = {}) {
 
   const config = {
     version: 1,
+    language,
+    language_reference: languageReference,
     test_cmd: testCmd,
     typecheck_cmd: typecheckCmd,
     lint_cmd: lintCmd,
@@ -1081,6 +1144,7 @@ function runCli() {
     switch (cmd) {
       case 'setup': {
         const cfg = setupFactory(rootDir, {
+          language: flags.language,
           testCmd: flags['test-cmd'],
           typecheckCmd: flags['typecheck-cmd'],
           lintCmd: flags['lint-cmd'],

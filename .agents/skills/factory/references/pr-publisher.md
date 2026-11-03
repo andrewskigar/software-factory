@@ -1,12 +1,11 @@
 # Stage 5 Sub-Agent: `pr-publisher`
 
-## Sub-Agent Definition (`define_subagent`)
+## Sub-Agent Registration (Antigravity & Claude Code)
 
 - **`Name`**: `pr-publisher`
 - **`Description`**: Finalizes documentation (`CONTEXT.md` / ADRs), runs final git status/test verification, pushes the feature branch, opens/updates the Pull Request (or local PR bundle), and writes `05-pr.md`.
-- **`EnableWriteTools`**: `true`
-- **`EnableSubagentTools`**: `false`
-- **`EnableMCPTools`**: `true`
+- **Google Antigravity**: Pre-defined at `.agents/agents/pr-publisher/agent.md` (or via `define_subagent` with `EnableWriteTools: true`, `EnableSubagentTools: false`, `EnableMCPTools: true`) and spawned via `invoke_subagent`.
+- **Claude Code**: Pre-defined at `.claude/agents/pr-publisher.md` and spawned via the `Task` / `Agent` tool (`subagent_type: "pr-publisher"`).
 
 ## System Prompt for `pr-publisher`
 
