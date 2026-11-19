@@ -73,6 +73,8 @@ Focus exclusively on this ticket. Later tickets belong to future sub-agents.
    - Run the full `test_cmd` suite to ensure zero regressions across earlier slices.
 6. **Commit & Update Ticket**:
    - If inside a git repository, stage and commit your changes with a clear message referencing the ticket (`feat(<slug>): <ticket title> [ticket <ID>]`).
+   - Commit on the branch you are already on (the run's `factory/<slug>` branch). Never switch, create, or reset branches.
+   - Tick `- [x]` only the criteria your tests actually prove. The Orchestrator's `complete-ticket` gate re-runs `test_cmd`, `typecheck_cmd`, and `lint_cmd` and rejects the ticket if any criterion is unticked or any command fails.
    - Check off `- [x]` every satisfied acceptance criterion in `.factory/runs/<run-id>/tickets/<ticket-file>` and append a `## Verification` block summarizing:
      - **RED**: test command + failure reason observed
      - **GREEN**: test command + pass count observed
@@ -82,6 +84,7 @@ Focus exclusively on this ticket. Later tickets belong to future sub-agents.
 
 ## Completion Criterion (Checked by `factory-state.mjs complete-ticket`)
 
-- Every `- [ ]` acceptance criterion in `tickets/<ticket-file>` is checked `- [x]`.
-- `test_cmd` (and `typecheck_cmd` / `lint_cmd` if configured) exits with code `0`.
+- The ticket is `claimed` (via `claim-ticket`) — unclaimed or blocked tickets are rejected.
+- Every `- [ ]` acceptance criterion in `tickets/<ticket-file>` has been checked `- [x]` by `slice-builder` (the gate never ticks boxes itself).
+- `complete-ticket` runs `test_cmd` (required) and `typecheck_cmd` / `lint_cmd` (if configured) itself; each must exit with code `0`. The passing commands are appended to the ticket under `## Gate verification`.
 - `tickets/<ticket-file>` has `**Status:** done` and a recorded verification summary.

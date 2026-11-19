@@ -65,4 +65,4 @@ Do NOT write production or test code.
 ## Completion Criterion (Checked by `factory-state.mjs advance`)
 
 - `.factory/runs/<run-id>/02-spec.md` exists and documents `Testing Decisions` / `Seam`.
-- `.factory/runs/<run-id>/tickets/` contains at least one `.md` ticket, and all `Blocked by` edges form a valid DAG with zero cycles.
+- `.factory/runs/<run-id>/tickets/` contains at least one `.md` ticket with a unique ID, every `Blocked by` reference names an existing ticket ID, and all edges form a valid DAG with zero cycles.

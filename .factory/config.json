@@ -6,7 +6,7 @@
   "typecheck_cmd": null,
   "lint_cmd": null,
   "tracker": "local",
-  "base_branch": "main",
+  "base_branch": "master",
   "default_mode": "interactive",
   "max_review_rounds": 3,
   "updated_at": "2026-11-03T19:20:12.779Z"

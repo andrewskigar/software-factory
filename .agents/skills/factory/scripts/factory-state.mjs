@@ -1,15 +1,16 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
 import path from 'node:path';
-import { execSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 /**
- * Safe shell helper that returns stdout or null when command fails.
+ * Run git with an argument array (no shell, so quoting is identical on Windows and POSIX).
+ * Returns trimmed stdout, or null when git fails or is not installed.
  */
-function tryExec(cmd, cwd) {
+function git(cwd, args) {
   try {
-    return execSync(cmd, {
+    return execFileSync('git', args, {
       cwd,
       stdio: ['ignore', 'pipe', 'ignore'],
       encoding: 'utf8',
@@ -17,6 +18,63 @@ function tryExec(cmd, cwd) {
   } catch {
     return null;
   }
+}
+
+/**
+ * Run git and throw a readable error (including git's stderr) when it fails.
+ */
+function gitOrThrow(cwd, args, context) {
+  try {
+    return execFileSync('git', args, {
+      cwd,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      encoding: 'utf8',
+    }).trim();
+  } catch (err) {
+    const stderr = String(err.stderr || err.message || '').trim();
+    throw new Error(`${context}: git ${args.join(' ')} failed. ${stderr}`);
+  }
+}
+
+function isGitRepo(cwd) {
+  return git(cwd, ['rev-parse', '--is-inside-work-tree']) === 'true';
+}
+
+function localBranchExists(cwd, name) {
+  return git(cwd, ['rev-parse', '--verify', '--quiet', `refs/heads/${name}`]) !== null;
+}
+
+function branchExists(cwd, name) {
+  return (
+    localBranchExists(cwd, name) ||
+    git(cwd, ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${name}`]) !== null
+  );
+}
+
+/**
+ * Write a file via temp-file + rename so a crash mid-write never leaves truncated JSON.
+ */
+function writeFileAtomic(filePath, content) {
+  const tmpPath = `${filePath}.${process.pid}.tmp`;
+  fs.writeFileSync(tmpPath, content, 'utf8');
+  fs.renameSync(tmpPath, filePath);
+}
+
+/**
+ * Detect the branch PRs should target. A configured branch is kept only if it actually exists,
+ * so a stale default (e.g. 'main' in a 'master' repo) is corrected on the next setup.
+ */
+export function detectBaseBranch(rootDir, configuredBranch = null) {
+  if (!isGitRepo(rootDir)) return configuredBranch ?? 'main';
+  if (configuredBranch && branchExists(rootDir, configuredBranch)) return configuredBranch;
+
+  const originHead = git(rootDir, ['symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD']);
+  if (originHead) return originHead.replace('refs/remotes/origin/', '');
+
+  for (const candidate of ['main', 'master', 'trunk', 'develop']) {
+    if (branchExists(rootDir, candidate)) return candidate;
+  }
+  return git(rootDir, ['branch', '--show-current']) || configuredBranch || 'main';
 }
 
 /**
@@ -150,18 +208,14 @@ export function setupFactory(rootDir, options = {}) {
       else if (content.includes('gitlab') || content.includes('glab')) tracker = 'gitlab';
       else tracker = 'local';
     } else {
-      const remote = tryExec('git remote get-url origin', rootDir) || '';
+      const remote = git(rootDir, ['remote', 'get-url', 'origin']) || '';
       if (remote.includes('github.com')) tracker = 'github';
       else if (remote.includes('gitlab')) tracker = 'gitlab';
       else tracker = 'local';
     }
   }
 
-  const baseBranch =
-    options.baseBranch ??
-    existing.base_branch ??
-    tryExec('git symbolic-ref refs/remotes/origin/HEAD', rootDir)?.replace('refs/remotes/origin/', '') ??
-    'main';
+  const baseBranch = options.baseBranch ?? detectBaseBranch(rootDir, existing.base_branch ?? null);
 
   const config = {
     version: 1,
@@ -326,6 +380,31 @@ export function loadTickets(runDir) {
   }
 
   return tickets;
+}
+
+/**
+ * Reject ticket graphs that would stall the run later: duplicate IDs, or `Blocked by`
+ * edges pointing at tickets that do not exist (those can never become unblocked).
+ */
+export function validateTicketGraph(tickets) {
+  const errors = [];
+  const fileById = new Map();
+  for (const t of tickets) {
+    if (fileById.has(t.id)) {
+      errors.push(`duplicate ticket id '${t.id}' in ${fileById.get(t.id)} and ${t.file}`);
+    } else {
+      fileById.set(t.id, t.file);
+    }
+  }
+  for (const t of tickets) {
+    const unknown = t.blocked_by.filter((depId) => !fileById.has(depId));
+    if (unknown.length > 0) {
+      errors.push(`ticket '${t.id}' (${t.file}) is blocked by unknown ticket id(s): ${unknown.join(', ')}`);
+    }
+  }
+  if (errors.length > 0) {
+    throw new Error(`Stage Gate Failed (SPEC -> IMPLEMENT): ${errors.join('; ')}.`);
+  }
 }
 
 /**
@@ -548,7 +627,7 @@ export function renderProgressMarkdown(state, frontier, nextAction) {
 - **Run ID**: \`${state.run_id}\`
 - **Mode**: \`${state.mode}\`
 - **Issue / Ref**: ${state.issue || 'Local prompt'}
-- **Branch / Base SHA**: \`${state.branch || 'HEAD'}\` (base: \`${state.base_sha || 'unknown'}\`)
+- **Branch**: \`${state.branch || 'n/a'}\` (base: \`${state.base_branch || 'unknown'}\` @ \`${state.base_sha || 'unknown'}\`)
 - **Review Round**: ${state.review_round} / ${state.max_review_rounds}
 
 ## Pipeline Progress
@@ -577,14 +656,15 @@ ${decisionsLines}
 }
 
 /**
- * Persist state.json and regenerate PROGRESS.md atomically.
+ * Build the full run view (state + live ticket frontier + next action) without touching disk.
  */
-function saveRunState(runDir, state) {
-  state.updated_at = new Date().toISOString();
+function buildRunView(runDir, state) {
   const tickets = loadTickets(runDir);
   const frontier = computeFrontier(tickets);
+  const cleanState = { ...state };
+  delete cleanState._runDir;
 
-  state.ticket_summary = {
+  cleanState.ticket_summary = {
     total: frontier.total,
     done: frontier.done.length,
     unblocked: frontier.unblocked.map((t) => t.id),
@@ -592,19 +672,90 @@ function saveRunState(runDir, state) {
     blocked: frontier.blocked.map((t) => t.id),
   };
 
-  const nextAction = computeNextAction(state, frontier, runDir);
-  const cleanState = { ...state };
-  delete cleanState._runDir;
+  const nextAction = computeNextAction(cleanState, frontier, runDir);
+  return { ...cleanState, frontier, next_action: nextAction };
+}
 
-  fs.writeFileSync(path.join(runDir, 'state.json'), JSON.stringify(cleanState, null, 2) + '\n', 'utf8');
-  const progressMd = renderProgressMarkdown({ ...cleanState, _runDir: runDir }, frontier, nextAction);
-  fs.writeFileSync(path.join(runDir, 'PROGRESS.md'), progressMd, 'utf8');
+/**
+ * Regenerate PROGRESS.md (only when its content changed). Never touches state.json,
+ * so it is safe to call from read-only commands.
+ */
+function refreshProgress(runDir, view) {
+  const { frontier, next_action: nextAction, ...state } = view;
+  const progressMd = renderProgressMarkdown({ ...state, _runDir: runDir }, frontier, nextAction);
+  const progressPath = path.join(runDir, 'PROGRESS.md');
+  const current = fs.existsSync(progressPath) ? fs.readFileSync(progressPath, 'utf8') : null;
+  if (current !== progressMd) writeFileAtomic(progressPath, progressMd);
+}
 
-  return {
-    ...cleanState,
-    frontier,
-    next_action: nextAction,
-  };
+/**
+ * Persist a state transition: bump updated_at, write state.json atomically, regenerate PROGRESS.md.
+ * Only mutating commands may call this — updated_at decides which run is "latest".
+ */
+function saveRunState(runDir, state) {
+  state.updated_at = new Date().toISOString();
+  const view = buildRunView(runDir, state);
+  const { frontier, next_action: _nextAction, ...persisted } = view;
+  writeFileAtomic(path.join(runDir, 'state.json'), JSON.stringify(persisted, null, 2) + '\n');
+  refreshProgress(runDir, view);
+  return view;
+}
+
+function readState(runDir) {
+  return JSON.parse(fs.readFileSync(path.join(runDir, 'state.json'), 'utf8'));
+}
+
+/**
+ * Refuse to start a run on top of uncommitted work: slice commits would sweep it into the PR.
+ * Changes under .factory/ are ignored because the factory itself writes there.
+ */
+function assertCleanWorkingTree(rootDir) {
+  const dirty = git(rootDir, ['status', '--porcelain', '--', '.', ':(exclude).factory']);
+  if (dirty) {
+    const files = dirty.split(/\r?\n/).slice(0, 10).join('\n  ');
+    throw new Error(
+      `Working tree has uncommitted changes; commit or stash them before starting a factory run ` +
+        `(or pass --allow-dirty to accept them into the run):\n  ${files}`
+    );
+  }
+}
+
+/**
+ * Put the repo on the branch this run will commit to, and return its name.
+ * Default: create `factory/<slug>` from the current HEAD. Never commits onto the base branch.
+ */
+function prepareRunBranch(rootDir, { slug, baseBranch, branch, useCurrentBranch }) {
+  const current = git(rootDir, ['branch', '--show-current']) || null;
+
+  if (branch) {
+    if (branch === baseBranch) {
+      throw new Error(`Refusing to run on the base branch '${baseBranch}'. Pick a feature branch name.`);
+    }
+    if (current === branch) return branch;
+    const args = localBranchExists(rootDir, branch) ? ['switch', branch] : ['switch', '-c', branch];
+    gitOrThrow(rootDir, args, `Could not switch to branch '${branch}'`);
+    return branch;
+  }
+
+  if (useCurrentBranch) {
+    if (!current) throw new Error('HEAD is detached; --use-current-branch needs a named branch.');
+    if (current === baseBranch) {
+      throw new Error(
+        `Refusing --use-current-branch on the base branch '${baseBranch}'; slice commits would land directly on it.`
+      );
+    }
+    return current;
+  }
+
+  const runBranch = `factory/${slug}`;
+  if (localBranchExists(rootDir, runBranch)) {
+    throw new Error(
+      `Branch '${runBranch}' already exists. Pass --branch <name> to use a different branch, ` +
+        `or delete/rename the old one.`
+    );
+  }
+  gitOrThrow(rootDir, ['switch', '-c', runBranch], `Could not create branch '${runBranch}'`);
+  return runBranch;
 }
 
 /**
@@ -618,12 +769,31 @@ export function initRun(rootDir, options = {}) {
   const runId = options.runId || `${datePrefix}-${slug}`;
 
   const runDir = path.join(rootDir, '.factory', 'runs', runId);
+  if (fs.existsSync(path.join(runDir, 'state.json'))) {
+    throw new Error(
+      `Factory run '${runId}' already exists. Resume it with 'resume ${runId}', or pick a different slug.`
+    );
+  }
+
+  // Git preparation happens before anything is written, so a refusal leaves no half-created run.
+  const baseBranch = config.base_branch || 'main';
+  let baseSha = options.baseSha || null;
+  let branch = options.branch || null;
+  if (isGitRepo(rootDir)) {
+    baseSha = baseSha || git(rootDir, ['rev-parse', '--short', 'HEAD']);
+    if (!options.allowDirty) assertCleanWorkingTree(rootDir);
+    branch = prepareRunBranch(rootDir, {
+      slug,
+      baseBranch,
+      branch: options.branch,
+      useCurrentBranch: Boolean(options.useCurrentBranch),
+    });
+  }
+
   fs.mkdirSync(path.join(runDir, 'tickets'), { recursive: true });
   fs.mkdirSync(path.join(runDir, 'research'), { recursive: true });
   fs.mkdirSync(path.join(runDir, 'reviews'), { recursive: true });
 
-  const baseSha = options.baseSha || tryExec('git rev-parse --short HEAD', rootDir) || 'HEAD';
-  const branch = options.branch || tryExec('git branch --show-current', rootDir) || `factory/${slug}`;
   const mode = options.mode || config.default_mode || 'interactive';
 
   const problemContent = `# Problem Statement
@@ -647,6 +817,7 @@ ${options.prompt || title}
     stage: 'TRIAGE',
     status: 'ACTIVE',
     branch,
+    base_branch: baseBranch,
     base_sha: baseSha,
     review_round: 0,
     max_review_rounds: config.max_review_rounds || 3,
@@ -657,7 +828,7 @@ ${options.prompt || title}
         at: new Date().toISOString(),
         event: 'INIT',
         stage: 'TRIAGE',
-        note: `Initialized run in '${mode}' mode.`,
+        note: `Initialized run in '${mode}' mode${branch ? ` on branch '${branch}'` : ''}.`,
       },
     ],
     created_at: new Date().toISOString(),
@@ -672,8 +843,9 @@ ${options.prompt || title}
  */
 export function getRunStatus(rootDir, runId = 'latest') {
   const runDir = resolveRunDir(rootDir, runId);
-  const state = JSON.parse(fs.readFileSync(path.join(runDir, 'state.json'), 'utf8'));
-  return saveRunState(runDir, state);
+  const view = buildRunView(runDir, readState(runDir));
+  refreshProgress(runDir, view);
+  return view;
 }
 
 /**
@@ -687,7 +859,8 @@ export function listRuns(rootDir) {
     .readdirSync(runsRoot, { withFileTypes: true })
     .filter((d) => d.isDirectory() && fs.existsSync(path.join(runsRoot, d.name, 'state.json')))
     .map((d) => {
-      const st = getRunStatus(rootDir, d.name);
+      const runDir = path.join(runsRoot, d.name);
+      const st = buildRunView(runDir, readState(runDir));
       return {
         run_id: st.run_id,
         title: st.title,
@@ -750,12 +923,68 @@ export function claimTicket(rootDir, runId, ticketId) {
   return saveRunState(runDir, state);
 }
 
+const VERIFICATION_STEPS = ['test_cmd', 'typecheck_cmd', 'lint_cmd'];
+const LAST_OUTPUT_LINES = 40;
+
 /**
- * Complete a claimed ticket after verifying acceptance criteria and recording TDD proof.
+ * Run the configured test/typecheck/lint commands from the repo root.
+ * Throws on the first failure with the tail of its output; returns what passed otherwise.
+ */
+export function runVerification(rootDir, config, context = 'Verification') {
+  if (!config.test_cmd) {
+    throw new Error(
+      `${context}: no test_cmd configured in .factory/config.json. ` +
+        `Run 'factory-state setup --test-cmd "<command>"' so completion can be verified.`
+    );
+  }
+
+  const results = [];
+  for (const name of VERIFICATION_STEPS) {
+    const command = config[name];
+    if (!command) continue;
+
+    const startedAt = Date.now();
+    const proc = spawnSync(command, {
+      cwd: rootDir,
+      shell: true,
+      encoding: 'utf8',
+      maxBuffer: 64 * 1024 * 1024,
+      timeout: Number(config.verify_timeout_ms) || 30 * 60 * 1000,
+    });
+    const durationMs = Date.now() - startedAt;
+
+    if (proc.error || proc.status !== 0) {
+      const reason = proc.error
+        ? proc.error.message
+        : proc.signal
+          ? `killed by ${proc.signal}`
+          : `exit code ${proc.status}`;
+      const tail = `${proc.stdout || ''}\n${proc.stderr || ''}`
+        .trim()
+        .split(/\r?\n/)
+        .slice(-LAST_OUTPUT_LINES)
+        .join('\n');
+      throw new Error(`${context}: ${name} failed (${reason}): ${command}\n--- last output ---\n${tail}`);
+    }
+    results.push({ name, command, duration_ms: durationMs });
+  }
+  return results;
+}
+
+/**
+ * Complete a claimed ticket. This is a real gate: the ticket must be claimed, every acceptance
+ * criterion must already be ticked by slice-builder, and test/typecheck/lint must pass.
  */
 export function completeTicket(rootDir, runId, ticketId, options = {}) {
+  if (options.checkAll) {
+    throw new Error(
+      `The --check-all option was removed: it ticked every acceptance criterion and defeated the gate. ` +
+        `slice-builder must tick each satisfied criterion in the ticket itself; complete-ticket only verifies.`
+    );
+  }
+
   const runDir = resolveRunDir(rootDir, runId);
-  const state = JSON.parse(fs.readFileSync(path.join(runDir, 'state.json'), 'utf8'));
+  const state = readState(runDir);
   const tickets = loadTickets(runDir);
 
   const normalizedTarget = String(ticketId).replace(/^#/, '');
@@ -763,20 +992,26 @@ export function completeTicket(rootDir, runId, ticketId, options = {}) {
   if (!ticket) {
     throw new Error(`Ticket '${ticketId}' not found in run '${state.run_id}'.`);
   }
+  if (ticket.status === 'done') {
+    throw new Error(`Ticket '${ticket.id}' is already done.`);
+  }
+  if (ticket.status !== 'claimed') {
+    throw new Error(
+      `Ticket '${ticket.id}' must be claimed (claim-ticket) before it can be completed; current status: ${ticket.status}.`
+    );
+  }
 
   let raw = fs.readFileSync(ticket.path, 'utf8');
 
-  if (options.checkAll) {
-    raw = raw.replace(/^\s*-\s*\[\s\]\s+/gm, '- [x] ');
-  }
-
-  // Re-check for any remaining unchecked acceptance criteria
   const remainingUnchecked = [...raw.matchAll(/^\s*-\s*\[\s\]\s+(.+)$/gm)].map((m) => m[1].trim());
   if (remainingUnchecked.length > 0) {
     throw new Error(
-      `Cannot complete ticket '${ticket.id}': ${remainingUnchecked.length} acceptance criteria are still unchecked.`
+      `Cannot complete ticket '${ticket.id}': ${remainingUnchecked.length} acceptance criteria are still unchecked:\n` +
+        remainingUnchecked.map((c) => `  - ${c}`).join('\n')
     );
   }
+
+  const verified = runVerification(rootDir, loadConfig(rootDir), `Cannot complete ticket '${ticket.id}'`);
 
   if (/^\*\*Status:\*\*\s*.+$/im.test(raw)) {
     raw = raw.replace(/^\*\*Status:\*\*\s*.+$/im, '**Status:** done');
@@ -786,7 +1021,7 @@ export function completeTicket(rootDir, runId, ticketId, options = {}) {
     raw += `\n**Status:** done\n`;
   }
 
-  const commitSha = options.commit || tryExec('git rev-parse --short HEAD', rootDir) || null;
+  const commitSha = options.commit || git(rootDir, ['rev-parse', '--short', 'HEAD']) || null;
   if (commitSha) {
     if (/^\*\*Commit:\*\*\s*.+$/im.test(raw)) {
       raw = raw.replace(/^\*\*Commit:\*\*\s*.+$/im, `**Commit:** ${commitSha}`);
@@ -799,6 +1034,11 @@ export function completeTicket(rootDir, runId, ticketId, options = {}) {
     raw += `\n## Verification\n\n${options.verification}\n`;
   }
 
+  const verifiedLines = verified
+    .map((v) => `- \`${v.name}\` (\`${v.command}\`): PASS (${v.duration_ms} ms)`)
+    .join('\n');
+  raw += `\n## Gate verification\n\nRun by \`factory-state complete-ticket\` at ${new Date().toISOString()}:\n\n${verifiedLines}\n`;
+
   fs.writeFileSync(ticket.path, raw, 'utf8');
 
   state.history.push({
@@ -807,6 +1047,7 @@ export function completeTicket(rootDir, runId, ticketId, options = {}) {
     stage: state.stage,
     ticket: ticket.id,
     commit: commitSha,
+    verified,
   });
 
   return saveRunState(runDir, state);
@@ -906,6 +1147,7 @@ export function advanceStage(rootDir, runId = 'latest') {
         `Stage Gate Failed (SPEC -> IMPLEMENT): At least one vertical slice ticket must exist in 'tickets/*.md'.`
       );
     }
+    validateTicketGraph(tickets);
 
     // In interactive mode, pause once for human approval of Spec & Seams before starting TDD loop
     if (state.mode === 'interactive' && !state.spec_approved) {
@@ -1111,6 +1353,9 @@ export function recordDecision(rootDir, runId, decisionText) {
 /**
  * Simple CLI argument parser.
  */
+// Flags that never take a value, so `init --afk my-slug` keeps `my-slug` as a positional.
+const BOOLEAN_FLAGS = new Set(['afk', 'check-all', 'allow-dirty', 'use-current-branch', 'help']);
+
 function parseCliArgs(argv) {
   const positional = [];
   const flags = {};
@@ -1119,7 +1364,7 @@ function parseCliArgs(argv) {
     if (arg.startsWith('--')) {
       const key = arg.slice(2);
       const next = argv[i + 1];
-      if (!next || next.startsWith('--')) {
+      if (BOOLEAN_FLAGS.has(key) || !next || next.startsWith('--')) {
         flags[key] = true;
       } else {
         flags[key] = next;
@@ -1166,6 +1411,8 @@ function runCli() {
           issue: flags.issue,
           branch: flags.branch,
           baseSha: flags.base,
+          allowDirty: Boolean(flags['allow-dirty']),
+          useCurrentBranch: Boolean(flags['use-current-branch']),
         });
         console.log(JSON.stringify(res, null, 2));
         break;

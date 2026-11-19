@@ -26,12 +26,17 @@ You are the **Orchestrator** of the Software Factory. Your role is to drive a pr
 Interpret the user's request and pick the matching entry point:
 
 - **`/factory setup`** → Run `node .agents/skills/factory/scripts/factory-state.mjs setup`, show the detected `.factory/config.json` (`language`, `language_reference`, `test_cmd`, `typecheck_cmd`, `lint_cmd`, `tracker`, `base_branch`), and confirm with the user.
-- **`/factory status`** or **`/factory list`** → Run `node .agents/skills/factory/scripts/factory-state.mjs list` (or `status <run-id>`) and present the pipeline progress table from `PROGRESS.md`.
+- **`/factory status`** or **`/factory list`** → Run `node .agents/skills/factory/scripts/factory-state.mjs list` (or `status <run-id>`) and present the pipeline progress table from `PROGRESS.md`. `status`, `list`, and `frontier` are read-only: they refresh `PROGRESS.md` but never change `state.json` or which run counts as `latest`.
 - **`/factory resume [<run-id>]`** → Run `node .agents/skills/factory/scripts/factory-state.mjs status <run-id>` (defaults to `latest`), read `.factory/runs/<run-id>/PROGRESS.md`, and execute `next_action` in the Orchestration Loop below.
 - **`/factory [--afk] <problem description or #issue>`** → Initialize a new run:
   ```bash
   node .agents/skills/factory/scripts/factory-state.mjs init "<short-slug>" --prompt "<full user request>" [--issue "<#id>"] [--afk]
   ```
+  In a git repo, `init` records the base commit and creates and switches to a dedicated `factory/<slug>` branch, so slice commits never land on the base branch. It refuses to start if:
+  - **the working tree has uncommitted changes** (outside `.factory/`): tell the user and ask whether to commit/stash first, or re-run with `--allow-dirty` to accept those changes into the run;
+  - **`factory/<slug>` already exists**: pick a new slug, or pass `--branch <name>`;
+  - the user wants to stay on their current feature branch: pass `--use-current-branch` (refused on the base branch).
+
   Then immediately enter the Orchestration Loop below.
 
 ---
@@ -82,10 +87,13 @@ Inspect `next_action` in the JSON output:
      ```
      *(Optional parallel frontier: if `next_action.parallel_candidates` lists multiple independent tickets that touch disjoint files, you may claim and spawn `slice-builder` instances in parallel using `Workspace: "share"` in Antigravity or parallel `Task` calls in Claude Code).*
   3. Spawn a **fresh** `slice-builder` sub-agent scoped strictly to that single ticket (`tickets/<ticket-file>`).
-  4. When `slice-builder` reports completion, verify and mark the ticket done:
+  4. When `slice-builder` reports completion, run the completion gate:
      ```bash
-     node .agents/skills/factory/scripts/factory-state.mjs complete-ticket <run-id> <ticket-id> --check-all --commit <sha> --verification "<RED->GREEN summary>"
+     node .agents/skills/factory/scripts/factory-state.mjs complete-ticket <run-id> <ticket-id> --commit <sha> --verification "<RED->GREEN summary>"
      ```
+     The gate does not trust the sub-agent's report. It rejects the ticket unless it is `claimed`, every acceptance criterion was ticked `- [x]` by `slice-builder`, and `test_cmd` / `typecheck_cmd` / `lint_cmd` all exit `0` when the gate runs them. Never tick criteria yourself to get past it.
+     - **If the gate rejects the ticket**, it stays `claimed` (`next_action` becomes `RESUME_OR_COMPLETE_TICKET`). Spawn a fresh `slice-builder` for the same ticket and pass it the gate's error output verbatim. If the same ticket fails the gate twice in a row, stop and ask the human.
+     - **If the gate says no `test_cmd` is configured**, ask the user for the test command and run `factory-state.mjs setup --test-cmd "<command>"`.
   5. Loop back to Step 1. Once `frontier.all_done` is `true`, run `advance <run-id>` to transition to `REVIEW`.
 
 - **`SPAWN_PARALLEL_REVIEWERS`** (Stage `REVIEW`):
