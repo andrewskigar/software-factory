@@ -1,13 +1,50 @@
 {
-  "version": 1,
-  "language": "javascript",
-  "language_reference": ".agents/skills/factory/references/languages/typescript-javascript.md",
-  "test_cmd": "npm test",
-  "typecheck_cmd": null,
-  "lint_cmd": null,
+  "version": 2,
   "tracker": "local",
   "base_branch": "master",
   "default_mode": "interactive",
   "max_review_rounds": 3,
-  "updated_at": "2026-11-03T19:20:12.779Z"
+  "strictness": "greenfield",
+  "security_review": "auto",
+  "ticket_verification": "full",
+  "baseline": "check",
+  "updated_at": "2026-11-20T09:52:48.647Z",
+  "components": [
+    {
+      "name": "root",
+      "path": ".",
+      "language": "javascript",
+      "language_version": "20.11",
+      "frameworks": [],
+      "project_type": "cli",
+      "package_manager": "npm",
+      "commands": {
+        "prepare": null,
+        "test": "npm test",
+        "typecheck": null,
+        "lint": null
+      },
+      "scoped_commands": {
+        "test": null,
+        "typecheck": null,
+        "lint": null
+      },
+      "extensions": [
+        ".js",
+        ".jsx",
+        ".ts",
+        ".tsx",
+        ".mjs",
+        ".cjs",
+        ".mts",
+        ".cts",
+        ".vue",
+        ".svelte"
+      ],
+      "packs": [
+        "references/languages/javascript.md",
+        "references/frameworks/cli.md"
+      ]
+    }
+  ]
 }

@@ -1,26 +1,41 @@
-# Modern Go (1.22+) Craftsmanship & Idioms
+# Go Craftsmanship & Idioms
 
-Disclosed language pack for `slice-builder` and `standards-reviewer` when operating in a Go repository (`go.mod`).
+Language pack for a Go component (`go.mod`). The minimum version is `language_version` (the `go` directive). **Use only features your version supports.** Idiomatic Go and the repo's conventions override generic OO advice in the universal directives: Go has no classes, so "final by default" and getters/setters translate to the rules below.
 
-## 1. Static Analysis & Type Safety (`go vet`, `staticcheck`, `golangci-lint`)
+## Baseline (Go 1.21+)
 
-- **Strict Type Discipline**: You MUST NOT use `any` (`interface{}`) in domain models, DTOs, or service contracts. Use concrete structs, narrow interfaces, or generic type parameters with tight constraints.
-- **Parse, Don't Validate**: Define distinct domain types (`type OrderID string`, `type Cents int64`) rather than passing raw `string` and `int` primitives across module boundaries (eliminating Primitive Obsession and parameter transposition bugs).
-- **Zero Linter Suppressions**: Code MUST pass `go vet ./...` and configured linters cleanly without `//nolint` directives.
+**Types and static analysis**
+- No `any`/`interface{}` in domain models, DTOs or service contracts. Use concrete structs, small interfaces, or generics with tight constraints.
+- Define distinct domain types (`type OrderID string`, `type Cents int64`) instead of passing raw primitives across package boundaries.
+- Code must pass `go vet ./...` and the configured `golangci-lint` without `//nolint`.
 
-## 2. Encapsulation, Immutability & Law of Demeter
+**Encapsulation and immutability**
+- Pass small DTOs, events and value objects by value, and copy slices/maps at boundaries so callers can't mutate shared state.
+- For types with invariants, keep fields unexported, validate in `NewX(...) (X, error)`, and expose read access as `x.Email()` (no `Get` prefix).
+- Don't chain through nested structs (`order.Customer().Billing().Card()`). Add a method on the owner.
 
-- **Immutable Value Semantics**: Pass DTOs, Domain Events, and small Value Objects **by value** (`OrderPlaced`, not `*OrderPlaced`) and copy slices defensively at boundaries so callers cannot mutate shared state.
-- **Constructor Invariants & Idiomatic Accessors**: When a domain struct has invariants, keep its fields unexported, enforce validation inside `New<Type>(...) (Type, error)`, and expose read access via idiomatic Go getters (`customer.Email()`, without a `Get` prefix).
-- **Law of Demeter**: Never chain through nested struct pointers (`order.Customer().Billing().Card().Last4()`). Define delegating methods on the owning receiver (`order.BillingCardLast4()`).
+**Composition and dependencies**
+- Accept interfaces, return structs. Define small (1–3 method) interfaces in the **consuming** package.
+- Use composition through struct fields. Don't embed structs just to borrow methods if that leaks them into the public API.
+- No package-level mutable state, global singletons, or side-effecting `init()` for dependencies. Wire everything explicitly in `main` or constructors (`NewCheckoutService(repo, clock)`).
 
-## 3. Composition, Consumer-Defined Interfaces & Dependency Injection
+**Control flow and errors**
+- Use typed constants for discrete states, validate them at boundaries, and avoid `fallthrough`.
+- Handle errors immediately with guard clauses, and wrap them with context: `fmt.Errorf("charge order %s: %w", id, err)`. Callers use `errors.Is`/`errors.As`. Keep the happy path unindented.
+- Never `panic` in domain or application code.
+- Pass `context.Context` as the first parameter to anything that does I/O.
 
-- **Accept Interfaces, Return Structs**: Define small, cohesive interfaces (1–3 methods, ISP & DIP) in the **consumer** package rather than exporting monolithic provider interfaces.
-- **Composition over Inheritance**: Go has no inheritance; use struct fields for collaborator composition. Do not embed structs merely to reuse implementation details if doing so leaks internal methods onto the public interface.
-- **Zero Global State or Singletons**: You MUST NEVER use package-level mutable variables, `sync.Once` global singletons, or side-effecting `init()` functions for domain dependencies. Wire dependencies explicitly in `main` or factory constructors (`NewCheckoutService(repo, clock)`).
+## Go 1.22+
 
-## 4. Control Flow & Explicit Error Handling
+- Loop variables are per-iteration, so drop the `v := v` copies.
+- Range over integers (`for i := range n`).
+- `net/http` patterns with methods and wildcards (`mux.HandleFunc("GET /orders/{id}", ...)`).
 
-- **Typed Constants & Exhaustive Switches**: Represent discrete domain states with typed constants (`type Status string`) and validate them at boundaries. Avoid `fallthrough` in `switch` statements.
-- **Guard Clauses & Wrapped Errors**: Handle every error immediately with early-return guard clauses (`if err != nil { return fmt.Errorf("charge order %s: %w", id, err) }`) using `%w` so callers can inspect error causes via `errors.Is` and `errors.As`. Keep the happy path unindented at the left margin. Never `panic` in domain or application logic.
+## Go 1.23+
+
+- Range-over-func iterators (`iter.Seq[T]`) for custom collections where they simplify callers.
+
+## Tests
+
+- Table-driven tests with `t.Run`, plus `httptest` for handlers.
+- Use fakes that satisfy consumer-defined interfaces instead of mocking frameworks, unless the repo already uses one.

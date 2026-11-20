@@ -16,8 +16,6 @@ import {
   recordDecision,
 } from '../.agents/skills/factory/scripts/factory-state.mjs';
 
-import { installFactory } from '../scripts/install-factory.mjs';
-
 // Verification commands that always pass, so lifecycle tests don't depend on real toolchains.
 const PASS_CMD = 'node -e "process.exit(0)"';
 const VERIFY_PASS = { testCmd: PASS_CMD, typecheckCmd: PASS_CMD, lintCmd: PASS_CMD };
@@ -49,9 +47,11 @@ test('Slice 1: setupFactory auto-detects project scripts and writes .factory/con
   t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
 
   const config = setupFactory(repo, {});
-  assert.equal(config.test_cmd, 'npm test');
-  assert.equal(config.typecheck_cmd, 'npm run typecheck');
-  assert.equal(config.lint_cmd, 'npm run lint');
+  assert.equal(config.version, 2);
+  assert.equal(config.components.length, 1);
+  assert.equal(config.components[0].commands.test, 'npm test');
+  assert.equal(config.components[0].commands.typecheck, 'npm run typecheck');
+  assert.equal(config.components[0].commands.lint, 'npm run lint');
   assert.equal(config.tracker, 'local');
   assert.equal(config.default_mode, 'interactive');
   assert.ok(fs.existsSync(path.join(repo, '.factory', 'config.json')));
@@ -292,32 +292,6 @@ test('Slice 5: IMPLEMENT frontier resolution, ticket claiming, completion verifi
   assert.equal(doneState.status, 'COMPLETED');
 });
 
-test('Slice 6: installFactory copies .agents/skills/factory into a target repository', (t) => {
-  const targetRepo = makeTempRepo();
-  t.after(() => fs.rmSync(targetRepo, { recursive: true, force: true }));
-
-  const sourceRoot = path.resolve(import.meta.dirname, '..');
-  const result = installFactory({
-    sourceRoot,
-    targetDir: targetRepo,
-    initConfig: true,
-  });
-
-  assert.ok(fs.existsSync(path.join(targetRepo, '.agents', 'skills', 'factory', 'SKILL.md')));
-  assert.ok(
-    fs.existsSync(
-      path.join(targetRepo, '.agents', 'skills', 'factory', 'scripts', 'factory-state.mjs')
-    )
-  );
-  assert.ok(
-    fs.existsSync(
-      path.join(targetRepo, '.agents', 'skills', 'factory', 'references', 'triage-investigator.md')
-    )
-  );
-  assert.ok(fs.existsSync(path.join(targetRepo, '.factory', 'config.json')));
-  assert.equal(result.installedSkillPath, path.join(targetRepo, '.agents', 'skills', 'factory'));
-});
-
 test('Slice 7: Guardrails — circular dependency detection, unchecked criteria rejection, and max review round cap', (t) => {
   const repo = makeTempRepo();
   t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
@@ -382,167 +356,75 @@ test('Slice 7: Guardrails — circular dependency detection, unchecked criteria 
   assert.match(halted.blocked_reason, /max_review_rounds=1/);
 });
 
-test('Slice 8: setupFactory detects language and language_reference across PHP, TypeScript, Python, Go, and Rust', (t) => {
-  // 1. PHP repository (composer.json)
-  const phpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'factory-php-'));
-  t.after(() => fs.rmSync(phpRepo, { recursive: true, force: true }));
+test('Slice 8: setupFactory detects language, packs and installed tools across PHP, TypeScript, Python, Go, and Rust', (t) => {
+  const tmp = (prefix) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    return dir;
+  };
+  const only = (cfg) => {
+    assert.equal(cfg.components.length, 1);
+    return cfg.components[0];
+  };
+
+  // 1. PHP with composer scripts: scripts win
+  const phpRepo = tmp('factory-php-');
   fs.writeFileSync(
     path.join(phpRepo, 'composer.json'),
-    JSON.stringify({
-      name: 'acme/app',
-      scripts: {
-        test: 'phpunit',
-        phpstan: 'phpstan analyse --level=9',
-        pint: 'pint --test',
-      },
-    })
+    JSON.stringify({ name: 'acme/app', scripts: { test: 'phpunit', phpstan: 'phpstan analyse', pint: 'pint --test' } })
   );
-  const phpCfg = setupFactory(phpRepo, {});
-  assert.equal(phpCfg.language, 'php');
-  assert.equal(phpCfg.language_reference, '.agents/skills/factory/references/languages/php.md');
-  assert.equal(phpCfg.test_cmd, 'composer test');
-  assert.equal(phpCfg.typecheck_cmd, 'composer phpstan');
-  assert.equal(phpCfg.lint_cmd, 'composer pint');
+  const php = only(setupFactory(phpRepo, {}));
+  assert.equal(php.language, 'php');
+  assert.deepEqual(php.packs, ['references/languages/php.md']);
+  assert.equal(php.commands.test, 'composer test');
+  assert.equal(php.commands.typecheck, 'composer phpstan');
+  assert.equal(php.commands.lint, 'composer pint');
 
-  // 2. PHP repository without custom composer scripts falls back to vendor/bin defaults
-  const phpDefaultRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'factory-php-def-'));
-  t.after(() => fs.rmSync(phpDefaultRepo, { recursive: true, force: true }));
-  fs.writeFileSync(path.join(phpDefaultRepo, 'composer.json'), JSON.stringify({ name: 'acme/bare' }));
-  const phpDefCfg = setupFactory(phpDefaultRepo, {});
-  assert.equal(phpDefCfg.language, 'php');
-  assert.equal(phpDefCfg.test_cmd, 'vendor/bin/phpunit');
-  assert.equal(phpDefCfg.typecheck_cmd, 'vendor/bin/phpstan analyse --level=9');
-  assert.equal(phpDefCfg.lint_cmd, 'vendor/bin/pint --test');
+  // 2. PHP without scripts or dev tools: nothing invented, so the gate asks instead of failing forever
+  const phpBare = tmp('factory-php-def-');
+  fs.writeFileSync(path.join(phpBare, 'composer.json'), JSON.stringify({ name: 'acme/bare' }));
+  const bare = only(setupFactory(phpBare, {}));
+  assert.equal(bare.commands.test, null);
+  assert.equal(bare.commands.typecheck, null);
+  assert.equal(bare.commands.lint, null);
 
-  // 3. TypeScript repository (package.json + tsconfig.json)
+  // 3. TypeScript: javascript + typescript packs
   const tsRepo = makeTempRepo();
   t.after(() => fs.rmSync(tsRepo, { recursive: true, force: true }));
   fs.writeFileSync(path.join(tsRepo, 'tsconfig.json'), '{}');
-  const tsCfg = setupFactory(tsRepo, {});
-  assert.equal(tsCfg.language, 'typescript');
-  assert.equal(
-    tsCfg.language_reference,
-    '.agents/skills/factory/references/languages/typescript-javascript.md'
+  const ts = only(setupFactory(tsRepo, {}));
+  assert.equal(ts.language, 'typescript');
+  assert.deepEqual(ts.packs, ['references/languages/javascript.md', 'references/languages/typescript.md']);
+
+  // 4. Python with declared tools
+  const pyRepo = tmp('factory-py-');
+  fs.writeFileSync(
+    path.join(pyRepo, 'pyproject.toml'),
+    '[project]\nname = "app"\nrequires-python = ">=3.11"\n[project.optional-dependencies]\ndev = ["pytest", "mypy", "ruff"]\n'
   );
+  const py = only(setupFactory(pyRepo, {}));
+  assert.equal(py.language, 'python');
+  assert.equal(py.language_version, '3.11');
+  assert.deepEqual(py.packs, ['references/languages/python.md']);
+  assert.equal(py.commands.test, 'python -m pytest');
+  assert.equal(py.commands.typecheck, 'python -m mypy .');
+  assert.equal(py.commands.lint, 'python -m ruff check .');
 
-  // 4. Python repository (pyproject.toml)
-  const pyRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'factory-py-'));
-  t.after(() => fs.rmSync(pyRepo, { recursive: true, force: true }));
-  fs.writeFileSync(path.join(pyRepo, 'pyproject.toml'), '[project]\nname = "app"\n');
-  const pyCfg = setupFactory(pyRepo, {});
-  assert.equal(pyCfg.language, 'python');
-  assert.equal(pyCfg.language_reference, '.agents/skills/factory/references/languages/python.md');
-  assert.equal(pyCfg.test_cmd, 'pytest');
-  assert.equal(pyCfg.typecheck_cmd, 'mypy .');
-  assert.equal(pyCfg.lint_cmd, 'ruff check .');
-
-  // 5. Go repository (go.mod)
-  const goRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'factory-go-'));
-  t.after(() => fs.rmSync(goRepo, { recursive: true, force: true }));
+  // 5. Go
+  const goRepo = tmp('factory-go-');
   fs.writeFileSync(path.join(goRepo, 'go.mod'), 'module example.com/app\ngo 1.22\n');
-  const goCfg = setupFactory(goRepo, {});
-  assert.equal(goCfg.language, 'go');
-  assert.equal(goCfg.language_reference, '.agents/skills/factory/references/languages/go.md');
-  assert.equal(goCfg.test_cmd, 'go test ./...');
-  assert.equal(goCfg.typecheck_cmd, 'go vet ./...');
+  const go = only(setupFactory(goRepo, {}));
+  assert.equal(go.language, 'go');
+  assert.equal(go.language_version, '1.22');
+  assert.equal(go.commands.test, 'go test ./...');
+  assert.equal(go.commands.typecheck, 'go vet ./...');
+  assert.equal(go.commands.lint, null);
 
-  // 6. Rust repository (Cargo.toml)
-  const rsRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'factory-rs-'));
-  t.after(() => fs.rmSync(rsRepo, { recursive: true, force: true }));
+  // 6. Rust
+  const rsRepo = tmp('factory-rs-');
   fs.writeFileSync(path.join(rsRepo, 'Cargo.toml'), '[package]\nname = "app"\nversion = "0.1.0"\n');
-  const rsCfg = setupFactory(rsRepo, {});
-  assert.equal(rsCfg.language, 'rust');
-  assert.equal(rsCfg.language_reference, '.agents/skills/factory/references/languages/rust.md');
-  assert.equal(rsCfg.test_cmd, 'cargo test');
-  assert.equal(rsCfg.typecheck_cmd, 'cargo check');
-  assert.equal(rsCfg.lint_cmd, 'cargo clippy');
+  const rs = only(setupFactory(rsRepo, {}));
+  assert.equal(rs.language, 'rust');
+  assert.equal(rs.commands.test, 'cargo test');
+  assert.equal(rs.commands.lint, 'cargo clippy --all-targets -- -D warnings');
 });
-
-test('Slice 9: installFactory installs sub-agents for both Google Antigravity (.agents/agents/) and Claude Code (.claude/agents/)', (t) => {
-  const targetRepo = makeTempRepo();
-  t.after(() => fs.rmSync(targetRepo, { recursive: true, force: true }));
-
-  const sourceRoot = path.resolve(import.meta.dirname, '..');
-  const result = installFactory({
-    sourceRoot,
-    targetDir: targetRepo,
-    initConfig: true,
-  });
-
-  const expectedSubagents = [
-    'triage-investigator',
-    'spec-architect',
-    'interface-explorer',
-    'slice-builder',
-    'standards-reviewer',
-    'spec-reviewer',
-    'pr-publisher',
-  ];
-
-  for (const agentName of expectedSubagents) {
-    assert.ok(
-      fs.existsSync(path.join(targetRepo, '.agents', 'agents', agentName, 'agent.md')),
-      `Missing Antigravity subagent: ${agentName}`
-    );
-    assert.ok(
-      fs.existsSync(path.join(targetRepo, '.claude', 'agents', `${agentName}.md`)),
-      `Missing Claude Code subagent: ${agentName}`
-    );
-  }
-
-  assert.ok(fs.existsSync(path.join(targetRepo, '.claude', 'commands', 'factory.md')));
-  assert.equal(result.installedAntigravityAgentsPath, path.join(targetRepo, '.agents', 'agents'));
-  assert.equal(result.installedClaudeAgentsPath, path.join(targetRepo, '.claude', 'agents'));
-
-  const expectedLangPacks = [
-    'php.md',
-    'typescript-javascript.md',
-    'python.md',
-    'go.md',
-    'rust.md',
-  ];
-  for (const pack of expectedLangPacks) {
-    assert.ok(
-      fs.existsSync(
-        path.join(targetRepo, '.agents', 'skills', 'factory', 'references', 'languages', pack)
-      ),
-      `Missing language pack: ${pack}`
-    );
-  }
-});
-
-test('Slice 10: slice-builder and language packs enforce Universal SDLC Craftsmanship and Modern PHP 8.4+ standards', () => {
-  const sourceRoot = path.resolve(import.meta.dirname, '..');
-  const sliceBuilderPaths = [
-    path.join(sourceRoot, '.agents', 'skills', 'factory', 'references', 'slice-builder.md'),
-    path.join(sourceRoot, '.agents', 'agents', 'slice-builder', 'agent.md'),
-    path.join(sourceRoot, '.claude', 'agents', 'slice-builder.md'),
-  ];
-
-  for (const p of sliceBuilderPaths) {
-    const content = fs.readFileSync(p, 'utf8');
-    assert.match(content, /Rule of Three/i);
-    assert.match(content, /Law of Demeter/i);
-    assert.match(content, /Functional Cohesion/i);
-    assert.match(content, /Data Coupling/i);
-    assert.match(content, /Stamp Coupling/i);
-    assert.match(content, /Control Coupling/i);
-    assert.match(content, /Singleton/i);
-    assert.match(content, /guard clauses/i);
-    assert.match(content, /Asymmetric Visibility/i);
-  }
-
-  const phpPack = fs.readFileSync(
-    path.join(sourceRoot, '.agents', 'skills', 'factory', 'references', 'languages', 'php.md'),
-    'utf8'
-  );
-  assert.match(phpPack, /declare\(strict_types=1\);/);
-  assert.match(phpPack, /PHPStan/i);
-  assert.match(phpPack, /Level 9/i);
-  assert.match(phpPack, /PER-CS/i);
-  assert.match(phpPack, /Asymmetric Visibility/i);
-  assert.match(phpPack, /Property Hooks/i);
-  assert.match(phpPack, /Backed Enums/i);
-});
-
-

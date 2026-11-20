@@ -1,0 +1,15 @@
+{
+  "name": "software-factory",
+  "version": "2.0.0",
+  "description": "AI Software Factory: triage → spec & seams → TDD slices → parallel review → PR, across isolated sub-agents for Claude Code, Google Antigravity and Pi. Works with PHP, Python, Go, JS/TS and Rust backends, frontends, CLIs and monorepos.",
+  "keywords": [
+    "tdd",
+    "sdlc",
+    "subagents",
+    "code-review",
+    "php",
+    "python",
+    "go",
+    "typescript"
+  ]
+}

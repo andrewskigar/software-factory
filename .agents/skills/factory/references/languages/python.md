@@ -1,34 +1,55 @@
-# Modern Python (3.12+) Craftsmanship & Idioms
+# Python Craftsmanship & Idioms
 
-Disclosed language pack for `slice-builder` and `standards-reviewer` when operating in a Python repository (`pyproject.toml` / `requirements.txt`).
+Language pack for a Python component (`pyproject.toml`, `requirements*.txt`, `setup.py`, `Pipfile`). The minimum version is `language_version` in `.factory/config.json` (from `requires-python` or `.python-version`). **Use only the syntax your version supports.** Framework overlays (Django, FastAPI) and the repo's conventions override this pack.
 
-## 1. Strict Type Safety & Static Analysis (`mypy --strict` / `pyright` + `ruff`)
+## Baseline (Python 3.9+)
 
-- **Complete Type Annotations**: Every function, method, and class attribute MUST carry explicit type annotations using modern Python 3.12+ syntax (`list[OrderItem]`, `dict[str, int]`, `int | str | None`, PEP 695 `type` aliases, and `[T]` generic syntax).
-- **Ban `Any` and Untyped Containers**: You MUST NOT use `typing.Any`, bare `dict`, or bare `list`. Model structured payloads with `@dataclass(frozen=True, slots=True)`, `TypedDict`, or `pydantic.BaseModel`.
-- **Structural Subtyping (`Protocol`)**: Use `typing.Protocol` at architectural seams (DIP & ISP) so callers depend on narrow behavioral contracts rather than concrete implementations.
-- **Zero Suppression Comments**: You MUST NEVER silence type checkers or linters with `# type: ignore` or `# noqa` to force a passing check. Resolve the underlying type or nullability mismatch.
+**Types and static analysis**
+- Annotate every new function, method and class attribute. Use built-in generics (`list[Order]`, `dict[str, int]`) and `from __future__ import annotations` where needed.
+- No `typing.Any`, bare `dict`/`list`, or untyped `**kwargs` in domain code. Model structured data as dataclasses, `TypedDict`, or the project's model library (pydantic, attrs).
+- Use `typing.Protocol` for narrow behavioural contracts at seams.
+- New code must pass the configured checker (`mypy`, `pyright`) and linter (`ruff`, `flake8`) at their configured strictness. Never add `# type: ignore` or `# noqa` to force green.
 
-## 2. Immutability & Modern Encapsulation
+**Immutability and encapsulation**
+- Use `@dataclass(frozen=True)` for DTOs, value objects, commands and events (`slots=True, kw_only=True` on 3.10+).
+- No `get_x()`/`set_x()` pairs. Use plain attributes, `@property` for computed or validated state, and domain-named methods for behaviour.
+- No mutable default arguments. Use `None` or `field(default_factory=list)`.
 
-- **Frozen Dataclasses for DTOs & Value Objects**: You MUST declare all DTOs, Value Objects, Commands, Queries, and Domain Events as `@dataclass(frozen=True, slots=True, kw_only=True)`:
+**Composition and dependencies**
+- Compose through injected `Protocol` collaborators rather than inheritance hierarchies.
+- No module-level mutable singletons, no `__new__` singleton tricks, and no global clients imported into domain code. Pass dependencies through `__init__` or function parameters.
+- Make parameters keyword-only (`*`) when there are more than two. No boolean flag parameters that switch behaviour.
+
+**Control flow**
+- Use `enum.Enum` (or `StrEnum` on 3.11+) instead of magic strings.
+- Use guard clauses with early `return`/`raise`, and raise domain-specific exceptions.
 
 ```python
+from __future__ import annotations
+
 from dataclasses import dataclass
 from decimal import Decimal
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@dataclass(frozen=True)
 class OrderPlaced:
     order_id: str
     customer_id: str
     total: Decimal
 ```
 
-- **Ban Boilerplate Getters & Setters**: You MUST NOT write `get_x()` or `set_x()` methods. Access attributes directly, and use `@property` and `@<attr>.setter` hooks when encapsulating validation or computed attributes:
+## Python 3.10+
+
+- `X | None` union syntax, `@dataclass(slots=True, kw_only=True)`.
+- `match`/`case` for branching over enums and unions, ending in `case _: assert_never(value)` (`typing_extensions.assert_never` before 3.11) so a missing case fails type checking.
+
+## Python 3.11+
+
+- `StrEnum`, `typing.Self`, `typing.assert_never`, and exception groups where they make sense.
+- `@typing.final` on concrete service classes:
 
 ```python
-from typing import final
+from typing import Final, final
 
 
 @final
@@ -45,20 +66,15 @@ class CustomerAccount:
     def email(self, value: str) -> None:
         normalized = value.strip().lower()
         if "@" not in normalized:
-            raise ValueError(f"Invalid email address: {value}")
+            raise InvalidEmail(value)
         self._email = normalized
 ```
 
-- **No Mutable Default Arguments**: Never use mutable defaults (`def add(items: list[str] = [])`); use `None` or `field(default_factory=list)`.
+## Python 3.12+
 
-## 3. Composition, Finality & Dependency Injection
+- PEP 695 generics and aliases: `class Repo[T]: ...`, `type OrderId = str`.
+- `@typing.override` on overriding methods.
 
-- **`@final` Concrete Classes**: Decorate concrete domain and service classes with `@typing.final` by default. Favor composition and injected `Protocol` collaborators over inheritance hierarchies.
-- **Zero Singletons**: You MUST NEVER implement Singletons (`__new__` overrides, `@lru_cache` global state holders, or module-level mutable instances). Pass all dependencies explicitly via `__init__` or function arguments.
-- **Keyword-Only Parameters & No Boolean Flags**: Enforce keyword-only arguments (`*`) on functions accepting more than two parameters. Never accept boolean flag arguments that switch a function's behavior; split into two focused functions.
+## Formatting
 
-## 4. Control Flow & Domain States
-
-- **`StrEnum` / `IntEnum` over Magic Literals**: Replace raw string states and magic numbers with `enum.StrEnum` or `enum.IntEnum`.
-- **Exhaustive `match` Statements**: Use `match` / `case` structural pattern matching with `typing.assert_never(state)` in the wildcard branch to guarantee compile-time exhaustiveness across Enum and Union variants.
-- **Guard Clauses**: Validate preconditions at the top of each function with early `return` or `raise` statements.
+- Follow the repo's formatter (`ruff format`, `black`, isort settings in `pyproject.toml`). Without one, use PEP 8 with an 88-character line length.

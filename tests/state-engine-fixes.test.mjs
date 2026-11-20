@@ -141,7 +141,7 @@ test('Fix 1f: complete-ticket refuses when no test_cmd is configured', (t) => {
   claimTicket(repo, runId, '01');
   tickBoxes(runDir, '01-a.md');
 
-  assert.throws(() => completeTicket(repo, runId, '01', {}), /no test_cmd configured/i);
+  assert.throws(() => completeTicket(repo, runId, '01', {}), /no test command configured/i);
 });
 
 test('Fix 1g: a passing completion records the verified commands in the ticket and history', (t) => {

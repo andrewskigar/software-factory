@@ -1,6 +1,6 @@
-# Modern Rust Craftsmanship & Idioms
+# Rust Craftsmanship & Idioms
 
-Disclosed language pack for `slice-builder` and `standards-reviewer` when operating in a Rust repository (`Cargo.toml`).
+Language pack for a Rust component (`Cargo.toml`). `language_version` is `rust-version` when declared. Use only features your toolchain and edition support; the repo's conventions and clippy config override this pack.
 
 ## 1. Strict Type Safety & Static Analysis (`cargo check`, `cargo clippy -- -D warnings`)
 

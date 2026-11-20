@@ -1,8 +1,8 @@
 ---
-description: Orchestrate an end-to-end AI Software Factory run across isolated sub-agents (.claude/agents/).
-argument-hint: "[setup | status | list | resume [run-id] | [--afk] <problem or #issue>]"
+description: Run the AI Software Factory from this template repo (development copy; installs use the skill directly).
+argument-hint: "[setup | status | list | resume [run-id] | [--afk] [--quick] <problem or #issue>]"
 ---
 
-Read `.agents/skills/factory/SKILL.md` and execute the AI Software Factory Orchestrator workflow for the user's request:
+Read `.agents/skills/factory/SKILL.md` and follow it for this request. In this repository the skill directory (`${CLAUDE_SKILL_DIR}` in that file) is `.agents/skills/factory`.
 
 `$ARGUMENTS`

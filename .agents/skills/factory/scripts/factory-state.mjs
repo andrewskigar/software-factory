@@ -1,8 +1,19 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import {
+  SKILL_DIR,
+  canonicalLanguage,
+  detectComponents,
+  detectStrictness,
+  packsFor,
+} from './lib/detect.mjs';
+import { captureBaseline, isTestFile, runVerification, selectComponents } from './lib/verify.mjs';
+
+export { detectComponents, SKILL_DIR } from './lib/detect.mjs';
+export { normalizeCommandForPlatform, runVerification, captureBaseline } from './lib/verify.mjs';
 
 /**
  * Run git with an argument array (no shell, so quoting is identical on Windows and POSIX).
@@ -88,118 +99,164 @@ export function slugify(text) {
     .slice(0, 48) || 'run';
 }
 
-export const LANGUAGE_PACK_MAP = {
-  php: '.agents/skills/factory/references/languages/php.md',
-  typescript: '.agents/skills/factory/references/languages/typescript-javascript.md',
-  javascript: '.agents/skills/factory/references/languages/typescript-javascript.md',
-  ts: '.agents/skills/factory/references/languages/typescript-javascript.md',
-  js: '.agents/skills/factory/references/languages/typescript-javascript.md',
-  python: '.agents/skills/factory/references/languages/python.md',
-  py: '.agents/skills/factory/references/languages/python.md',
-  go: '.agents/skills/factory/references/languages/go.md',
-  golang: '.agents/skills/factory/references/languages/go.md',
-  rust: '.agents/skills/factory/references/languages/rust.md',
-  rs: '.agents/skills/factory/references/languages/rust.md',
+const CONFIG_DEFAULTS = {
+  version: 2,
+  tracker: 'local',
+  base_branch: 'main',
+  default_mode: 'interactive',
+  max_review_rounds: 3,
+  strictness: 'greenfield',
+  security_review: 'auto',
+  ticket_verification: 'full',
+  baseline: 'check',
 };
 
+function normalizeComponent(component) {
+  const base = {
+    name: component.name || 'root',
+    path: component.path || '.',
+    language: canonicalLanguage(component.language) || 'generic',
+    language_version: component.language_version ?? null,
+    frameworks: component.frameworks || [],
+    project_type: component.project_type || 'unknown',
+    ...component,
+  };
+  base.language = canonicalLanguage(base.language) || 'generic';
+  base.commands = { prepare: null, test: null, typecheck: null, lint: null, ...(component.commands || {}) };
+  base.scoped_commands = { test: null, typecheck: null, lint: null, ...(component.scoped_commands || {}) };
+  if (base.extensions === undefined) base.extensions = null;
+  const extra = (component.extra_packs || []).map((p) => toPosix(String(p)));
+  base.packs = [...new Set([...packsFor(base), ...extra])];
+  return base;
+}
+
 /**
- * Auto-detect project language, commands, and issue tracker and write .factory/config.json.
+ * Accept both config v2 (components) and v1 (single top-level language + *_cmd fields).
+ * A v1 config becomes one component at the repo root, so old installs keep working.
+ */
+export function normalizeConfig(raw) {
+  if (!raw) return null;
+  if (Array.isArray(raw.components)) {
+    return { ...CONFIG_DEFAULTS, ...raw, version: 2, components: raw.components.map(normalizeComponent) };
+  }
+  const { language, language_reference: _ref, test_cmd, typecheck_cmd, lint_cmd, ...rest } = raw;
+  const component = normalizeComponent({
+    name: 'root',
+    path: '.',
+    language: language || 'generic',
+    commands: { test: test_cmd ?? null, typecheck: typecheck_cmd ?? null, lint: lint_cmd ?? null },
+  });
+  return { ...CONFIG_DEFAULTS, ...rest, version: 2, components: [component] };
+}
+
+const languageFamily = (language) => (language === 'typescript' ? 'javascript' : language);
+
+/** User-set values win (including `false` = disabled); null means "detect". */
+function mergeCommandSet(existing = {}, detected = {}) {
+  const merged = { ...detected };
+  for (const [key, value] of Object.entries(existing)) {
+    if (value !== null && value !== undefined) merged[key] = value;
+    else if (!(key in merged)) merged[key] = null;
+  }
+  return merged;
+}
+
+function mergeComponents(existing, detected) {
+  const used = new Set();
+  const merged = detected.map((found) => {
+    const prior = existing.find(
+      (e) => !used.has(e) && e.path === found.path && languageFamily(e.language) === languageFamily(found.language)
+    );
+    if (!prior) return normalizeComponent(found);
+    used.add(prior);
+    return normalizeComponent({
+      ...found,
+      name: prior.name,
+      extra_packs: prior.extra_packs,
+      extensions: prior.extensions ?? found.extensions,
+      commands: mergeCommandSet(prior.commands, found.commands),
+      scoped_commands: mergeCommandSet(prior.scoped_commands, found.scoped_commands),
+    });
+  });
+  for (const prior of existing) {
+    if (used.has(prior)) continue;
+    const hasCommands = Object.values(prior.commands || {}).some(Boolean);
+    if (prior.language === 'generic' && detected.length > 0 && !hasCommands) continue;
+    merged.push(normalizeComponent(prior));
+  }
+  return merged;
+}
+
+const COMMAND_OPTIONS = {
+  prepareCmd: ['commands', 'prepare'],
+  testCmd: ['commands', 'test'],
+  typecheckCmd: ['commands', 'typecheck'],
+  lintCmd: ['commands', 'lint'],
+  scopedTestCmd: ['scoped_commands', 'test'],
+  scopedTypecheckCmd: ['scoped_commands', 'typecheck'],
+  scopedLintCmd: ['scoped_commands', 'lint'],
+};
+
+function applyComponentOptions(components, options) {
+  const commandKeys = Object.keys(COMMAND_OPTIONS).filter((k) => options[k] !== undefined && options[k] !== null);
+  if (commandKeys.length === 0 && !options.language) return components;
+
+  let target;
+  if (options.component) {
+    target = components.find((c) => c.name === options.component);
+    if (!target) {
+      throw new Error(
+        `Unknown component '${options.component}'. Configured components: ${components.map((c) => c.name).join(', ')}.`
+      );
+    }
+  } else if (components.length === 1) {
+    target = components[0];
+  } else {
+    throw new Error(
+      `This repo has several components (${components.map((c) => c.name).join(', ')}); pass --component <name> ` +
+        `to say which one the command/language option applies to.`
+    );
+  }
+
+  for (const key of commandKeys) {
+    const [group, step] = COMMAND_OPTIONS[key];
+    const value = options[key];
+    target[group][step] = value === 'none' || value === false ? false : String(value);
+  }
+  if (options.language) {
+    target.language = canonicalLanguage(options.language);
+    target.packs = normalizeComponent({ ...target, packs: undefined }).packs;
+  }
+  return components;
+}
+
+function parseSecurityOption(value) {
+  if (value === undefined || value === null) return undefined;
+  if (value === true || value === 'true' || value === 'on') return true;
+  if (value === false || value === 'false' || value === 'off') return false;
+  return 'auto';
+}
+
+/**
+ * Detect every component (language, version, frameworks, project type, installed tools) and write
+ * .factory/config.json. Values the user already set are kept; only nulls are re-detected.
  */
 export function setupFactory(rootDir, options = {}) {
   const factoryDir = path.join(rootDir, '.factory');
-  const runsDir = path.join(factoryDir, 'runs');
-  fs.mkdirSync(runsDir, { recursive: true });
+  fs.mkdirSync(path.join(factoryDir, 'runs'), { recursive: true });
 
   const configPath = path.join(factoryDir, 'config.json');
   const existing = fs.existsSync(configPath)
-    ? JSON.parse(fs.readFileSync(configPath, 'utf8'))
-    : {};
+    ? normalizeConfig(JSON.parse(fs.readFileSync(configPath, 'utf8')))
+    : null;
 
-  let language = options.language ? String(options.language).toLowerCase() : existing.language ?? null;
-  let testCmd = options.testCmd ?? existing.test_cmd ?? null;
-  let typecheckCmd = options.typecheckCmd ?? existing.typecheck_cmd ?? null;
-  let lintCmd = options.lintCmd ?? existing.lint_cmd ?? null;
-
-  const composerPath = path.join(rootDir, 'composer.json');
-  const pkgPath = path.join(rootDir, 'package.json');
-
-  if (fs.existsSync(composerPath)) {
-    if (!language) language = 'php';
-    try {
-      const composer = JSON.parse(fs.readFileSync(composerPath, 'utf8'));
-      const scripts = composer.scripts || {};
-      if (!testCmd) {
-        testCmd = scripts.test ? 'composer test' : 'vendor/bin/phpunit';
-      }
-      if (!typecheckCmd) {
-        if (scripts.phpstan) typecheckCmd = 'composer phpstan';
-        else if (scripts.stan) typecheckCmd = 'composer stan';
-        else if (scripts.psalm) typecheckCmd = 'composer psalm';
-        else typecheckCmd = 'vendor/bin/phpstan analyse --level=9';
-      }
-      if (!lintCmd) {
-        if (scripts.lint) lintCmd = 'composer lint';
-        else if (scripts.cs) lintCmd = 'composer cs';
-        else if (scripts.pint) lintCmd = 'composer pint';
-        else lintCmd = 'vendor/bin/pint --test';
-      }
-    } catch {
-      if (!testCmd) testCmd = 'vendor/bin/phpunit';
-      if (!typecheckCmd) typecheckCmd = 'vendor/bin/phpstan analyse --level=9';
-      if (!lintCmd) lintCmd = 'vendor/bin/pint --test';
-    }
-  } else if (fs.existsSync(pkgPath)) {
-    try {
-      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
-      const scripts = pkg.scripts || {};
-      const deps = { ...(pkg.dependencies || {}), ...(pkg.devDependencies || {}) };
-      if (!language) {
-        language =
-          fs.existsSync(path.join(rootDir, 'tsconfig.json')) || Boolean(deps.typescript)
-            ? 'typescript'
-            : 'javascript';
-      }
-      const runner = fs.existsSync(path.join(rootDir, 'pnpm-lock.yaml'))
-        ? 'pnpm'
-        : fs.existsSync(path.join(rootDir, 'bun.lockb')) || fs.existsSync(path.join(rootDir, 'bun.lock'))
-          ? 'bun'
-          : 'npm';
-      if (!testCmd && scripts.test) testCmd = `${runner} test`;
-      if (!typecheckCmd && (scripts.typecheck || scripts['check-types'])) {
-        const scriptName = scripts.typecheck ? 'typecheck' : 'check-types';
-        typecheckCmd = `${runner} run ${scriptName}`;
-      }
-      if (!lintCmd && scripts.lint) lintCmd = `${runner} run lint`;
-    } catch {
-      if (!language) language = 'javascript';
-    }
-  } else if (fs.existsSync(path.join(rootDir, 'Cargo.toml'))) {
-    if (!language) language = 'rust';
-    if (!testCmd) testCmd = 'cargo test';
-    if (!typecheckCmd) typecheckCmd = 'cargo check';
-    if (!lintCmd) lintCmd = 'cargo clippy';
-  } else if (
-    fs.existsSync(path.join(rootDir, 'pyproject.toml')) ||
-    fs.existsSync(path.join(rootDir, 'requirements.txt'))
-  ) {
-    if (!language) language = 'python';
-    if (!testCmd) testCmd = 'pytest';
-    if (!typecheckCmd) typecheckCmd = 'mypy .';
-    if (!lintCmd) lintCmd = 'ruff check .';
-  } else if (fs.existsSync(path.join(rootDir, 'go.mod'))) {
-    if (!language) language = 'go';
-    if (!testCmd) testCmd = 'go test ./...';
-    if (!typecheckCmd) typecheckCmd = 'go vet ./...';
+  let components = mergeComponents(existing?.components || [], detectComponents(rootDir));
+  if (components.length === 0) {
+    components = [normalizeComponent({ name: 'root', path: '.', language: 'generic' })];
   }
+  components = applyComponentOptions(components, options);
 
-  if (!language) {
-    language = 'generic';
-  }
-  const languageReference =
-    options.languageReference ?? LANGUAGE_PACK_MAP[language] ?? existing.language_reference ?? null;
-
-  // Detect issue tracker from docs/agents/issue-tracker.md or git remote
-  let tracker = options.tracker ?? existing.tracker ?? null;
+  let tracker = options.tracker ?? existing?.tracker ?? null;
   if (!tracker) {
     const trackerDocPath = path.join(rootDir, 'docs', 'agents', 'issue-tracker.md');
     if (fs.existsSync(trackerDocPath)) {
@@ -215,19 +272,19 @@ export function setupFactory(rootDir, options = {}) {
     }
   }
 
-  const baseBranch = options.baseBranch ?? detectBaseBranch(rootDir, existing.base_branch ?? null);
-
   const config = {
-    version: 1,
-    language,
-    language_reference: languageReference,
-    test_cmd: testCmd,
-    typecheck_cmd: typecheckCmd,
-    lint_cmd: lintCmd,
+    ...CONFIG_DEFAULTS,
+    ...(existing || {}),
+    version: 2,
     tracker,
-    base_branch: baseBranch,
-    default_mode: options.mode ?? existing.default_mode ?? 'interactive',
-    max_review_rounds: Number(options.maxReviewRounds ?? existing.max_review_rounds ?? 3),
+    base_branch: options.baseBranch ?? detectBaseBranch(rootDir, existing?.base_branch ?? null),
+    default_mode: options.mode ?? existing?.default_mode ?? 'interactive',
+    max_review_rounds: Number(options.maxReviewRounds ?? existing?.max_review_rounds ?? 3),
+    strictness: options.strictness ?? existing?.strictness ?? detectStrictness(rootDir),
+    security_review: parseSecurityOption(options.securityReview) ?? existing?.security_review ?? 'auto',
+    ticket_verification: options.ticketVerification ?? existing?.ticket_verification ?? 'full',
+    baseline: options.baseline ?? existing?.baseline ?? 'check',
+    components,
     updated_at: new Date().toISOString(),
   };
 
@@ -236,15 +293,54 @@ export function setupFactory(rootDir, options = {}) {
 }
 
 /**
- * Load .factory/config.json or initialize defaults if missing.
+ * Load .factory/config.json (normalised to v2) or initialize it if missing.
  */
 export function loadConfig(rootDir) {
   const configPath = path.join(rootDir, '.factory', 'config.json');
   if (!fs.existsSync(configPath)) {
     return setupFactory(rootDir, {});
   }
-  return JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  return normalizeConfig(JSON.parse(fs.readFileSync(configPath, 'utf8')));
 }
+
+/** Whether this run gets the third (security) review axis. */
+function resolveSecurityReview(config) {
+  if (config.security_review === true) return true;
+  if (config.security_review === false) return false;
+  return (config.components || []).some((c) => c.project_type === 'backend');
+}
+
+/** Components a ticket targets: its **Component:** field, the only component, or all of them. */
+function ticketComponents(ticket, config) {
+  if (ticket.components && ticket.components.length > 0) return ticket.components;
+  return (config.components || []).length === 1 ? [config.components[0].name] : ['all'];
+}
+
+/** Absolute paths of the packs an agent must read for the given components. */
+export function packPathsFor(config, componentNames, rootDir = process.cwd()) {
+  const components = selectComponents(config, componentNames);
+  const rel = ['references/precedence.md'];
+  for (const c of components) for (const p of c.packs || []) if (!rel.includes(p)) rel.push(p);
+  rel.push('references/seams.md');
+  // Built-in packs live in the skill; extra_packs may point at files in the repo itself.
+  return rel.map((p) => toPosix(p.startsWith('references/') ? path.join(SKILL_DIR, p) : path.resolve(rootDir, p)));
+}
+
+function toPosix(p) {
+  return p.replace(/\\/g, '/');
+}
+
+/**
+ * How to invoke this CLI. Relative when the skill lives inside the repo (portable, and matches
+ * the permission rule the installer writes), absolute otherwise (global or plugin install).
+ */
+function cliCommand(rootDir = process.cwd(), scriptName = 'factory-state.mjs') {
+  const script = path.join(SKILL_DIR, 'scripts', scriptName);
+  const rel = path.relative(rootDir, script);
+  if (!rel.startsWith('..') && !path.isAbsolute(rel)) return `node ${toPosix(rel)}`;
+  return `node "${toPosix(script)}"`;
+}
+const promptFile = (agent) => toPosix(path.join(SKILL_DIR, 'agents', `${agent}.md`));
 
 /**
  * Resolve a runId ("latest" or explicit slug/id) to its directory and state.json.
@@ -322,6 +418,19 @@ export function parseTicketFile(filePath) {
   const commitMatch = raw.match(/^\*\*Commit:\*\*\s*(.+)$/im) || raw.match(/^Commit:\s*(.+)$/im);
   const commit = commitMatch ? commitMatch[1].trim() : null;
 
+  const componentMatch =
+    raw.match(/^\*\*Components?:\*\*\s*(.+)$/im) || raw.match(/^Components?:\s*(.+)$/im);
+  const components = componentMatch
+    ? componentMatch[1]
+        .split(/[,;]+/)
+        .map((c) => c.trim().replace(/`/g, ''))
+        .filter(Boolean)
+    : [];
+
+  const testChangeMatch =
+    raw.match(/^\*\*Test change:\*\*\s*(.+)$/im) || raw.match(/^Test change:\s*(.+)$/im);
+  const testChangeRequired = !(testChangeMatch && /^(not[- ]required|none|no\b|optional)/i.test(testChangeMatch[1].trim()));
+
   const unchecked = [...raw.matchAll(/^\s*-\s*\[\s\]\s+(.+)$/gm)].map((m) => m[1].trim());
   const checked = [...raw.matchAll(/^\s*-\s*\[[xX]\]\s+(.+)$/gm)].map((m) => m[1].trim());
 
@@ -341,6 +450,8 @@ export function parseTicketFile(filePath) {
     blocked_by: blockedBy,
     seam,
     commit,
+    components,
+    test_change_required: testChangeRequired,
     criteria_total: unchecked.length + checked.length,
     criteria_checked: checked.length,
     criteria_unchecked: unchecked,
@@ -386,8 +497,23 @@ export function loadTickets(runDir) {
  * Reject ticket graphs that would stall the run later: duplicate IDs, or `Blocked by`
  * edges pointing at tickets that do not exist (those can never become unblocked).
  */
-export function validateTicketGraph(tickets) {
+export function validateTicketGraph(tickets, config = null) {
   const errors = [];
+  const componentNames = (config?.components || []).map((c) => c.name);
+  if (componentNames.length > 1) {
+    for (const t of tickets) {
+      if (t.components.length === 0) {
+        errors.push(
+          `ticket '${t.id}' (${t.file}) has no '**Component:**' line; this repo has several components (${componentNames.join(', ')}), so each ticket must name the one(s) it changes, or 'all'`
+        );
+        continue;
+      }
+      const unknown = t.components.filter((c) => c !== 'all' && !componentNames.includes(c));
+      if (unknown.length > 0) {
+        errors.push(`ticket '${t.id}' (${t.file}) names unknown component(s): ${unknown.join(', ')} (known: ${componentNames.join(', ')})`);
+      }
+    }
+  }
   const fileById = new Map();
   for (const t of tickets) {
     if (fileById.has(t.id)) {
@@ -444,12 +570,29 @@ export function computeFrontier(tickets) {
 /**
  * Compute the next deterministic orchestrator instruction for the run.
  */
-export function computeNextAction(state, frontier, runDir) {
+export function computeNextAction(state, frontier, runDir, config = null) {
+  const cfg = config || { components: [] };
+  const rootDir = path.resolve(runDir, '..', '..', '..');
+  const CLI = cliCommand(rootDir);
+  // Pi has no native sub-agents; this runner starts each one as an isolated `pi -p` process.
+  const PI_RUNNER = `${cliCommand(rootDir, 'pi-subagent.mjs')} run`;
+  const packsFor = (names) => (cfg.components?.length ? packPathsFor(cfg, names, rootDir) : []);
+  const advance = (summary) => ({
+    action: 'ADVANCE_STAGE',
+    command: `${CLI} advance ${state.run_id}`,
+    summary,
+  });
+  const spawn = (subagent, summary, extra = {}) => ({
+    action: 'SPAWN_SUBAGENT',
+    subagent,
+    prompt_file: promptFile(subagent),
+    pi_runner: PI_RUNNER,
+    summary,
+    ...extra,
+  });
+
   if (state.status === 'COMPLETED' || state.stage === 'DONE') {
-    return {
-      action: 'NONE',
-      summary: 'Factory run is COMPLETED.',
-    };
+    return { action: 'NONE', summary: 'Factory run is COMPLETED.' };
   }
 
   if (state.status === 'BLOCKED_NEEDS_HUMAN') {
@@ -464,76 +607,77 @@ export function computeNextAction(state, frontier, runDir) {
       action: 'WAIT_HUMAN_APPROVAL',
       summary:
         state.waiting_reason ||
-        `Waiting for human input/approval at stage ${state.stage}. Run 'factory-state approve ${state.run_id}' once confirmed.`,
+        `Waiting for human input/approval at stage ${state.stage}. Run '${CLI} approve ${state.run_id}' once confirmed.`,
     };
   }
 
+  const multi = (cfg.components || []).length > 1;
+
   switch (state.stage) {
     case 'TRIAGE': {
-      const briefPath = path.join(runDir, '01-brief.md');
-      if (!fs.existsSync(briefPath)) {
-        return {
-          action: 'SPAWN_SUBAGENT',
-          subagent: 'triage-investigator',
-          reference: '.agents/skills/factory/references/triage-investigator.md',
-          summary: 'Spawn triage-investigator to reproduce/verify the problem and write 01-brief.md.',
-        };
+      if (!fs.existsSync(path.join(runDir, '01-brief.md'))) {
+        const quickNote =
+          state.lane === 'quick'
+            ? ` Quick lane: SPEC is skipped, so the brief must also carry a '**Seam:**' line${multi ? " and a '**Component:**' line" : ''}; the gate turns its acceptance criteria into the single ticket.`
+            : '';
+        return spawn(
+          'triage-investigator',
+          `Spawn triage-investigator to reproduce/verify the problem and write 01-brief.md.${quickNote}`
+        );
       }
-      return {
-        action: 'ADVANCE_STAGE',
-        command: `node .agents/skills/factory/scripts/factory-state.mjs advance ${state.run_id}`,
-        summary: '01-brief.md exists. Run advance to validate the Triage gate.',
-      };
+      return advance('01-brief.md exists. Run advance to validate the Triage gate.');
     }
 
     case 'SPEC': {
-      const specPath = path.join(runDir, '02-spec.md');
-      if (!fs.existsSync(specPath) || frontier.total === 0) {
-        return {
-          action: 'SPAWN_SUBAGENT',
-          subagent: 'spec-architect',
-          reference: '.agents/skills/factory/references/spec-architect.md',
-          summary:
-            'Spawn spec-architect to define test seams in 02-spec.md and break work into vertical tickets in tickets/*.md.',
-        };
+      if (!fs.existsSync(path.join(runDir, '02-spec.md')) || frontier.total === 0) {
+        return spawn(
+          'spec-architect',
+          `Spawn spec-architect to define test seams in 02-spec.md and break work into vertical tickets in tickets/*.md.${multi ? ' Every ticket must name its **Component:**.' : ''}`,
+          { packs: packsFor(null), components: (cfg.components || []).map((c) => c.name) }
+        );
       }
-      return {
-        action: 'ADVANCE_STAGE',
-        command: `node .agents/skills/factory/scripts/factory-state.mjs advance ${state.run_id}`,
-        summary: '02-spec.md and tickets exist. Run advance to validate the Spec gate.',
-      };
+      return advance('02-spec.md and tickets exist. Run advance to validate the Spec gate.');
     }
 
     case 'IMPLEMENT': {
       if (frontier.all_done) {
-        return {
-          action: 'ADVANCE_STAGE',
-          command: `node .agents/skills/factory/scripts/factory-state.mjs advance ${state.run_id}`,
-          summary: 'All tickets are done. Run advance to enter Two-Axis Review.',
-        };
+        return advance('All tickets are done. Run advance to enter review.');
       }
-      if (frontier.claimed.length > 0) {
-        const t = frontier.claimed[0];
+      const sliceAction = (t, action, summary, extra = {}) => {
+        const components = ticketComponents(t, cfg);
         return {
-          action: 'RESUME_OR_COMPLETE_TICKET',
+          action,
           subagent: 'slice-builder',
+          prompt_file: promptFile('slice-builder'),
+          pi_runner: PI_RUNNER,
           ticket: t.id,
           ticket_file: `tickets/${t.file}`,
-          reference: '.agents/skills/factory/references/slice-builder.md',
-          summary: `Ticket ${t.id} (${t.title}) is currently claimed. Complete it with slice-builder.`,
+          components,
+          packs: packsFor(components),
+          complete_command: `${CLI} complete-ticket ${state.run_id} ${t.id} --commit <sha> --verification "<RED->GREEN summary>"`,
+          summary,
+          ...extra,
         };
+      };
+      if (frontier.claimed.length > 0) {
+        const t = frontier.claimed[0];
+        return sliceAction(
+          t,
+          'RESUME_OR_COMPLETE_TICKET',
+          `Ticket ${t.id} (${t.title}) is currently claimed. Complete it with slice-builder.`
+        );
       }
       if (frontier.unblocked.length > 0) {
-        const nextTicket = frontier.unblocked[0];
-        return {
-          action: 'CLAIM_AND_SPAWN_SLICE_BUILDER',
-          subagent: 'slice-builder',
-          ticket: nextTicket.id,
-          ticket_file: `tickets/${nextTicket.file}`,
-          parallel_candidates: frontier.unblocked.map((u) => u.id),
-          reference: '.agents/skills/factory/references/slice-builder.md',
-          summary: `Claim unblocked frontier ticket ${nextTicket.id} (${nextTicket.title}) and spawn a fresh slice-builder sub-agent.`,
-        };
+        const t = frontier.unblocked[0];
+        return sliceAction(
+          t,
+          'CLAIM_AND_SPAWN_SLICE_BUILDER',
+          `Claim unblocked frontier ticket ${t.id} (${t.title}) and spawn a fresh slice-builder sub-agent.`,
+          {
+            claim_command: `${CLI} claim-ticket ${state.run_id} ${t.id}`,
+            parallel_candidates: frontier.unblocked.map((u) => u.id),
+          }
+        );
       }
       return {
         action: 'ASK_HUMAN',
@@ -543,39 +687,31 @@ export function computeNextAction(state, frontier, runDir) {
 
     case 'REVIEW': {
       const round = state.review_round || 1;
-      const stdPath = path.join(runDir, 'reviews', `round-${round}-standards.md`);
-      const specPath = path.join(runDir, 'reviews', `round-${round}-spec.md`);
-      if (!fs.existsSync(stdPath) || !fs.existsSync(specPath)) {
+      const axes = reviewAxes(state);
+      const missing = axes.filter((axis) => !fs.existsSync(path.join(runDir, 'reviews', `round-${round}-${axis}.md`)));
+      if (missing.length > 0) {
+        const subagents = missing.map((axis) => `${axis}-reviewer`);
         return {
           action: 'SPAWN_PARALLEL_REVIEWERS',
-          subagents: ['standards-reviewer', 'spec-reviewer'],
+          subagents,
+          prompt_files: Object.fromEntries(subagents.map((s) => [s, promptFile(s)])),
+          pi_runner: PI_RUNNER,
           round,
-          reference: '.agents/skills/factory/references/reviewers.md',
-          summary: `Spawn standards-reviewer and spec-reviewer in parallel for Review Round ${round}.`,
+          packs: packsFor(null),
+          verify_command: `${CLI} verify ${state.run_id}`,
+          summary: `Spawn ${subagents.join(', ')} in parallel for Review Round ${round}.`,
         };
       }
-      return {
-        action: 'ADVANCE_STAGE',
-        command: `node .agents/skills/factory/scripts/factory-state.mjs advance ${state.run_id}`,
-        summary: `Review Round ${round} reports exist. Run advance to evaluate verdicts.`,
-      };
+      return advance(`Review Round ${round} reports exist. Run advance to evaluate verdicts.`);
     }
 
     case 'PR': {
-      const prPath = path.join(runDir, '05-pr.md');
-      if (!fs.existsSync(prPath)) {
-        return {
-          action: 'SPAWN_SUBAGENT',
-          subagent: 'pr-publisher',
-          reference: '.agents/skills/factory/references/pr-publisher.md',
-          summary: 'Spawn pr-publisher to push branch, open PR, and write 05-pr.md.',
-        };
+      if (!fs.existsSync(path.join(runDir, '05-pr.md'))) {
+        return spawn('pr-publisher', 'Spawn pr-publisher to verify, push branch, open PR, and write 05-pr.md.', {
+          verify_command: `${CLI} verify ${state.run_id}`,
+        });
       }
-      return {
-        action: 'ADVANCE_STAGE',
-        command: `node .agents/skills/factory/scripts/factory-state.mjs advance ${state.run_id}`,
-        summary: '05-pr.md exists. Run advance to mark the Factory Run DONE.',
-      };
+      return advance('05-pr.md exists. Run advance to mark the Factory Run DONE.');
     }
 
     default:
@@ -583,9 +719,21 @@ export function computeNextAction(state, frontier, runDir) {
   }
 }
 
+/** Review axes for a run: standards + spec, plus security when enabled at init. */
+function reviewAxes(state) {
+  return state.security_review ? ['standards', 'spec', 'security'] : ['standards', 'spec'];
+}
+
 /**
  * Render PROGRESS.md (the low-resolution dashboard read on every session start).
  */
+function baselineLine(state) {
+  const baseline = state.baseline;
+  if (!baseline) return '';
+  if (baseline.failing.length === 0) return `- **Baseline**: all checks green at \`${baseline.sha}\`\n`;
+  return `- **Baseline**: already failing before this run (gated on changed files only, or not gated): ${baseline.failing.map((f) => `\`${f}\``).join(', ')}\n`;
+}
+
 export function renderProgressMarkdown(state, frontier, nextAction) {
   const stageOrder = ['TRIAGE', 'SPEC', 'IMPLEMENT', 'REVIEW', 'PR', 'DONE'];
   const currentIdx = stageOrder.indexOf(state.stage);
@@ -628,8 +776,9 @@ export function renderProgressMarkdown(state, frontier, nextAction) {
 - **Mode**: \`${state.mode}\`
 - **Issue / Ref**: ${state.issue || 'Local prompt'}
 - **Branch**: \`${state.branch || 'n/a'}\` (base: \`${state.base_branch || 'unknown'}\` @ \`${state.base_sha || 'unknown'}\`)
-- **Review Round**: ${state.review_round} / ${state.max_review_rounds}
-
+- **Lane**: \`${state.lane || 'standard'}\`${state.lane === 'quick' ? ' (SPEC skipped)' : ''}
+- **Review Round**: ${state.review_round} / ${state.max_review_rounds} (axes: ${reviewAxes(state).join(', ')})
+${baselineLine(state)}
 ## Pipeline Progress
 
 ${stageBar}
@@ -672,7 +821,11 @@ function buildRunView(runDir, state) {
     blocked: frontier.blocked.map((t) => t.id),
   };
 
-  const nextAction = computeNextAction(cleanState, frontier, runDir);
+  const configPath = path.resolve(runDir, '..', '..', 'config.json');
+  const config = fs.existsSync(configPath)
+    ? normalizeConfig(JSON.parse(fs.readFileSync(configPath, 'utf8')))
+    : null;
+  const nextAction = computeNextAction(cleanState, frontier, runDir, config);
   return { ...cleanState, frontier, next_action: nextAction };
 }
 
@@ -761,6 +914,34 @@ function prepareRunBranch(rootDir, { slug, baseBranch, branch, useCurrentBranch 
 /**
  * Initialize a new Factory Run in .factory/runs/<runId>/.
  */
+/**
+ * A repo whose checks already fail would block every ticket. Refuse until the user knowingly
+ * accepts that baseline; accepted failing checks are then gated on changed files only.
+ */
+function assertBaselineAccepted(baseline, accepted) {
+  const failing = baseline.results.filter((r) => !r.ok);
+  if (failing.length === 0) return;
+  const brokenPrepare = failing.find((r) => r.step === 'prepare');
+  if (brokenPrepare) {
+    throw new Error(
+      `Baseline check failed: the '${brokenPrepare.component}' prepare command fails before any change (${brokenPrepare.reason}). ` +
+        `Fix it or change it with 'factory-state setup --prepare-cmd ... --component ${brokenPrepare.component}'.\n${brokenPrepare.tail || ''}`
+    );
+  }
+  if (accepted) return;
+  const details = failing
+    .map((r) => `- ${r.component}:${r.step} (${r.command}) → ${r.reason}\n${(r.tail || '').replace(/^/gm, '    ')}`)
+    .join('\n');
+  throw new Error(
+    `Baseline check: these checks already fail on ${baseline.sha} before the run changes anything:\n${details}\n\n` +
+      `Options:\n` +
+      `  1. Fix them first (or fix the command in .factory/config.json), then re-run init.\n` +
+      `  2. Re-run init with --accept-baseline: those checks are then gated only on files the run changes ` +
+      `(using scoped_commands) or skipped where no scoped command exists.\n` +
+      `  3. Re-run init with --skip-baseline to not check at all (every ticket will fail on these checks).`
+  );
+}
+
 export function initRun(rootDir, options = {}) {
   const config = loadConfig(rootDir);
   const title = options.title || options.slug || options.prompt || 'factory-run';
@@ -779,9 +960,14 @@ export function initRun(rootDir, options = {}) {
   const baseBranch = config.base_branch || 'main';
   let baseSha = options.baseSha || null;
   let branch = options.branch || null;
+  let baseline = null;
   if (isGitRepo(rootDir)) {
     baseSha = baseSha || git(rootDir, ['rev-parse', '--short', 'HEAD']);
     if (!options.allowDirty) assertCleanWorkingTree(rootDir);
+    if (!options.skipBaseline && config.baseline !== 'skip') {
+      baseline = captureBaseline(rootDir, config);
+      assertBaselineAccepted(baseline, Boolean(options.acceptBaseline));
+    }
     branch = prepareRunBranch(rootDir, {
       slug,
       baseBranch,
@@ -795,6 +981,7 @@ export function initRun(rootDir, options = {}) {
   fs.mkdirSync(path.join(runDir, 'reviews'), { recursive: true });
 
   const mode = options.mode || config.default_mode || 'interactive';
+  const lane = options.lane === 'quick' ? 'quick' : 'standard';
 
   const problemContent = `# Problem Statement
 
@@ -819,16 +1006,22 @@ ${options.prompt || title}
     branch,
     base_branch: baseBranch,
     base_sha: baseSha,
+    lane,
+    strictness: config.strictness || 'greenfield',
+    security_review: resolveSecurityReview(config),
+    baseline,
     review_round: 0,
     max_review_rounds: config.max_review_rounds || 3,
-    spec_approved: mode === 'afk',
+    spec_approved: mode === 'afk' || lane === 'quick',
     decisions: [],
     history: [
       {
         at: new Date().toISOString(),
         event: 'INIT',
         stage: 'TRIAGE',
-        note: `Initialized run in '${mode}' mode${branch ? ` on branch '${branch}'` : ''}.`,
+        note:
+          `Initialized ${lane} run in '${mode}' mode${branch ? ` on branch '${branch}'` : ''}` +
+          `${baseline && baseline.failing.length ? ` (accepted failing baseline: ${baseline.failing.join(', ')})` : ''}.`,
       },
     ],
     created_at: new Date().toISOString(),
@@ -923,57 +1116,63 @@ export function claimTicket(rootDir, runId, ticketId) {
   return saveRunState(runDir, state);
 }
 
-const VERIFICATION_STEPS = ['test_cmd', 'typecheck_cmd', 'lint_cmd'];
-const LAST_OUTPUT_LINES = 40;
+function isAncestor(rootDir, ancestor, descendant) {
+  return git(rootDir, ['merge-base', '--is-ancestor', ancestor, descendant]) !== null;
+}
 
 /**
- * Run the configured test/typecheck/lint commands from the repo root.
- * Throws on the first failure with the tail of its output; returns what passed otherwise.
+ * Check what git can prove about a slice: everything is committed, the commit exists, is new on this
+ * run's branch, and (unless the ticket opts out) the slice's commits touched at least one test file.
  */
-export function runVerification(rootDir, config, context = 'Verification') {
-  if (!config.test_cmd) {
+function assertSliceCommitted(rootDir, state, ticket, commitRef) {
+  const dirty = git(rootDir, ['status', '--porcelain', '--', '.', ':(exclude).factory']);
+  if (dirty) {
     throw new Error(
-      `${context}: no test_cmd configured in .factory/config.json. ` +
-        `Run 'factory-state setup --test-cmd "<command>"' so completion can be verified.`
+      `Cannot complete ticket '${ticket.id}': the working tree has uncommitted changes. ` +
+        `slice-builder must commit the slice before completion:\n  ${dirty.split(/\r?\n/).slice(0, 10).join('\n  ')}`
     );
   }
 
-  const results = [];
-  for (const name of VERIFICATION_STEPS) {
-    const command = config[name];
-    if (!command) continue;
-
-    const startedAt = Date.now();
-    const proc = spawnSync(command, {
-      cwd: rootDir,
-      shell: true,
-      encoding: 'utf8',
-      maxBuffer: 64 * 1024 * 1024,
-      timeout: Number(config.verify_timeout_ms) || 30 * 60 * 1000,
-    });
-    const durationMs = Date.now() - startedAt;
-
-    if (proc.error || proc.status !== 0) {
-      const reason = proc.error
-        ? proc.error.message
-        : proc.signal
-          ? `killed by ${proc.signal}`
-          : `exit code ${proc.status}`;
-      const tail = `${proc.stdout || ''}\n${proc.stderr || ''}`
-        .trim()
-        .split(/\r?\n/)
-        .slice(-LAST_OUTPUT_LINES)
-        .join('\n');
-      throw new Error(`${context}: ${name} failed (${reason}): ${command}\n--- last output ---\n${tail}`);
-    }
-    results.push({ name, command, duration_ms: durationMs });
+  const commitFull = git(rootDir, ['rev-parse', '--verify', '--quiet', `${commitRef}^{commit}`]);
+  if (!commitFull) {
+    throw new Error(`Cannot complete ticket '${ticket.id}': '${commitRef}' is not a commit in this repository.`);
   }
-  return results;
+  const baseFull = git(rootDir, ['rev-parse', '--verify', '--quiet', `${state.base_sha}^{commit}`]);
+  if (baseFull && (commitFull === baseFull || isAncestor(rootDir, commitFull, baseFull))) {
+    throw new Error(
+      `Cannot complete ticket '${ticket.id}': commit ${commitRef} is already part of the base (${state.base_sha}); ` +
+        `the slice has not been committed on the run branch yet.`
+    );
+  }
+  if (!isAncestor(rootDir, commitFull, 'HEAD')) {
+    throw new Error(`Cannot complete ticket '${ticket.id}': commit ${commitRef} is not on the current branch.`);
+  }
+
+  if (ticket.test_change_required && baseFull) {
+    const previous = [...(state.history || [])]
+      .reverse()
+      .filter((h) => h.event === 'COMPLETE_TICKET' && h.commit)
+      .map((h) => git(rootDir, ['rev-parse', '--verify', '--quiet', `${h.commit}^{commit}`]))
+      .find((sha) => sha && sha !== commitFull && isAncestor(rootDir, sha, commitFull));
+    const from = previous || baseFull;
+    const files = (git(rootDir, ['diff', '--name-only', '--relative', `${from}..${commitFull}`]) || '')
+      .split(/\r?\n/)
+      .filter(Boolean);
+    if (!files.some(isTestFile)) {
+      throw new Error(
+        `Cannot complete ticket '${ticket.id}': none of the files changed in ${from.slice(0, 7)}..${commitFull.slice(0, 7)} ` +
+          `is a test file. Add a test at the ticket's seam, or (prefactoring/config-only tickets) set ` +
+          `'**Test change:** not-required — <reason>' in the ticket.`
+      );
+    }
+  }
+  return commitFull.slice(0, 7);
 }
 
 /**
  * Complete a claimed ticket. This is a real gate: the ticket must be claimed, every acceptance
- * criterion must already be ticked by slice-builder, and test/typecheck/lint must pass.
+ * criterion must already be ticked by slice-builder, the slice must be committed on the run branch
+ * (with a test change), and the targeted components' test/typecheck/lint must pass.
  */
 export function completeTicket(rootDir, runId, ticketId, options = {}) {
   if (options.checkAll) {
@@ -1011,7 +1210,23 @@ export function completeTicket(rootDir, runId, ticketId, options = {}) {
     );
   }
 
-  const verified = runVerification(rootDir, loadConfig(rootDir), `Cannot complete ticket '${ticket.id}'`);
+  const config = loadConfig(rootDir);
+  const components = ticketComponents(ticket, config);
+
+  let commitSha = options.commit || null;
+  if (isGitRepo(rootDir) && state.base_sha) {
+    commitSha = assertSliceCommitted(rootDir, state, ticket, options.commit || 'HEAD');
+  } else if (!commitSha) {
+    commitSha = git(rootDir, ['rev-parse', '--short', 'HEAD']) || null;
+  }
+
+  const { results: verified, skipped } = runVerification(rootDir, config, {
+    context: `Cannot complete ticket '${ticket.id}'`,
+    components,
+    scope: 'ticket',
+    baseSha: state.base_sha,
+    baseline: state.baseline,
+  });
 
   if (/^\*\*Status:\*\*\s*.+$/im.test(raw)) {
     raw = raw.replace(/^\*\*Status:\*\*\s*.+$/im, '**Status:** done');
@@ -1021,7 +1236,6 @@ export function completeTicket(rootDir, runId, ticketId, options = {}) {
     raw += `\n**Status:** done\n`;
   }
 
-  const commitSha = options.commit || git(rootDir, ['rev-parse', '--short', 'HEAD']) || null;
   if (commitSha) {
     if (/^\*\*Commit:\*\*\s*.+$/im.test(raw)) {
       raw = raw.replace(/^\*\*Commit:\*\*\s*.+$/im, `**Commit:** ${commitSha}`);
@@ -1034,9 +1248,12 @@ export function completeTicket(rootDir, runId, ticketId, options = {}) {
     raw += `\n## Verification\n\n${options.verification}\n`;
   }
 
-  const verifiedLines = verified
-    .map((v) => `- \`${v.name}\` (\`${v.command}\`): PASS (${v.duration_ms} ms)`)
-    .join('\n');
+  const verifiedLines = [
+    ...verified.map(
+      (v) => `- \`${v.component}\` \`${v.name}\` (\`${v.command}\`${v.mode === 'scoped' ? ', scoped' : ''}): PASS (${v.duration_ms} ms)`
+    ),
+    ...skipped.map((s) => `- \`${s.component}\` \`${s.step}_cmd\`: SKIPPED (${s.reason})`),
+  ].join('\n');
   raw += `\n## Gate verification\n\nRun by \`factory-state complete-ticket\` at ${new Date().toISOString()}:\n\n${verifiedLines}\n`;
 
   fs.writeFileSync(ticket.path, raw, 'utf8');
@@ -1047,10 +1264,30 @@ export function completeTicket(rootDir, runId, ticketId, options = {}) {
     stage: state.stage,
     ticket: ticket.id,
     commit: commitSha,
+    components,
     verified,
+    skipped,
   });
 
   return saveRunState(runDir, state);
+}
+
+/**
+ * Run full verification for a run (all components, full commands, baseline honoured).
+ * Read-only: used by reviewers and pr-publisher for the final green check.
+ */
+export function verifyRun(rootDir, runId = 'latest', options = {}) {
+  const runDir = resolveRunDir(rootDir, runId);
+  const state = readState(runDir);
+  const config = loadConfig(rootDir);
+  const result = runVerification(rootDir, config, {
+    context: `Verification of run '${state.run_id}'`,
+    components: options.components || null,
+    scope: 'full',
+    baseSha: state.base_sha,
+    baseline: state.baseline,
+  });
+  return { run_id: state.run_id, passed: true, ...result };
 }
 
 /**
@@ -1074,6 +1311,72 @@ function parseReviewReport(filePath) {
 /**
  * Validate current stage gate and advance the Factory Run to the next stage.
  */
+/** Text of a `**Label:** value` line in a markdown artifact, or null. */
+function fieldValue(markdown, label) {
+  const match =
+    markdown.match(new RegExp(`^\\*\\*${label}:\\*\\*\\s*(.+)$`, 'im')) ||
+    markdown.match(new RegExp(`^${label}:\\s*(.+)$`, 'im'));
+  return match ? match[1].trim() : null;
+}
+
+/**
+ * Quick lane: skip SPEC by deriving a minimal 02-spec.md and a single ticket from the brief.
+ * The brief's acceptance criteria become the ticket's criteria (unticked).
+ */
+function writeQuickLaneSpec(runDir, state, brief, config) {
+  const criteria = [...brief.matchAll(/^\s*-\s*\[[ xX]\]\s+(.+)$/gm)].map((m) => m[1].trim());
+  if (criteria.length === 0) {
+    throw new Error(
+      `Stage Gate Failed (TRIAGE -> IMPLEMENT, quick lane): '01-brief.md' needs at least one '- [ ] <criterion>' acceptance criterion.`
+    );
+  }
+  const components = config.components || [];
+  const component = fieldValue(brief, 'Components?') || (components.length > 1 ? 'all' : null);
+  if (component && component !== 'all') {
+    const unknown = component
+      .split(/[,;]+/)
+      .map((c) => c.trim().replace(/`/g, ''))
+      .filter((c) => c && !components.some((k) => k.name === c));
+    if (unknown.length > 0) {
+      throw new Error(
+        `Stage Gate Failed (TRIAGE -> IMPLEMENT, quick lane): brief names unknown component(s) ${unknown.join(', ')} (known: ${components.map((c) => c.name).join(', ')}).`
+      );
+    }
+  }
+  const seam = fieldValue(brief, 'Seam') || 'The public interface named under Key interfaces in 01-brief.md';
+  const summary = fieldValue(brief, 'Summary') || state.title;
+
+  const spec = `# Spec (quick lane)
+
+Generated from [01-brief.md](./01-brief.md) by the quick lane, which skips the SPEC stage.
+
+## Problem Statement
+${summary}
+
+## Testing Decisions
+- **Seam:** ${seam}
+- Tests assert the acceptance criteria in 01-brief.md through that seam.
+
+## Out of Scope
+See 01-brief.md.
+`;
+  fs.writeFileSync(path.join(runDir, '02-spec.md'), spec, 'utf8');
+
+  const ticketFile = `01-${slugify(summary).slice(0, 40)}.md`;
+  const ticket = `# 01: ${summary}
+
+**What to build:** ${summary}
+**Seam:** ${seam}
+${component ? `**Component:** ${component}\n` : ''}**Blocked by:** None
+**Status:** ready-for-agent
+
+## Acceptance criteria
+${criteria.map((c) => `- [ ] ${c}`).join('\n')}
+`;
+  fs.writeFileSync(path.join(runDir, 'tickets', ticketFile), ticket, 'utf8');
+  return ticketFile;
+}
+
 export function advanceStage(rootDir, runId = 'latest') {
   const runDir = resolveRunDir(rootDir, runId);
   const state = JSON.parse(fs.readFileSync(path.join(runDir, 'state.json'), 'utf8'));
@@ -1117,6 +1420,21 @@ export function advanceStage(rootDir, runId = 'latest') {
       );
     }
 
+    if (state.lane === 'quick') {
+      const ticketFile = writeQuickLaneSpec(runDir, state, brief, loadConfig(rootDir));
+      state.stage = 'IMPLEMENT';
+      state.status = 'ACTIVE';
+      state.waiting_reason = null;
+      state.history.push({
+        at: new Date().toISOString(),
+        event: 'ADVANCE_QUICK_LANE',
+        from: 'TRIAGE',
+        to: 'IMPLEMENT',
+        ticket: ticketFile,
+      });
+      return saveRunState(runDir, state);
+    }
+
     state.stage = 'SPEC';
     state.status = 'ACTIVE';
     state.waiting_reason = null;
@@ -1147,7 +1465,7 @@ export function advanceStage(rootDir, runId = 'latest') {
         `Stage Gate Failed (SPEC -> IMPLEMENT): At least one vertical slice ticket must exist in 'tickets/*.md'.`
       );
     }
-    validateTicketGraph(tickets);
+    validateTicketGraph(tickets, loadConfig(rootDir));
 
     // In interactive mode, pause once for human approval of Spec & Seams before starting TDD loop
     if (state.mode === 'interactive' && !state.spec_approved) {
@@ -1198,27 +1516,33 @@ export function advanceStage(rootDir, runId = 'latest') {
 
   if (state.stage === 'REVIEW') {
     const round = state.review_round || 1;
-    const stdReport = parseReviewReport(path.join(runDir, 'reviews', `round-${round}-standards.md`));
-    const specReport = parseReviewReport(path.join(runDir, 'reviews', `round-${round}-spec.md`));
+    const axes = reviewAxes(state);
+    const reports = axes.map((axis) => ({
+      axis,
+      file: `reviews/round-${round}-${axis}.md`,
+      ...parseReviewReport(path.join(runDir, 'reviews', `round-${round}-${axis}.md`)),
+    }));
 
-    if (!stdReport.exists || !specReport.exists) {
+    const missing = reports.filter((r) => !r.exists);
+    if (missing.length > 0) {
       throw new Error(
-        `Stage Gate Failed (REVIEW): Both 'reviews/round-${round}-standards.md' and 'reviews/round-${round}-spec.md' must exist.`
+        `Stage Gate Failed (REVIEW): ${reports.map((r) => `'${r.file}'`).join(', ')} must all exist (missing: ${missing.map((r) => r.file).join(', ')}).`
       );
     }
-    if (!stdReport.verdict || !specReport.verdict) {
+    if (reports.some((r) => !r.verdict)) {
       throw new Error(
-        `Stage Gate Failed (REVIEW): Both review files must declare '**Verdict:** PASS' or '**Verdict:** FAIL'.`
+        `Stage Gate Failed (REVIEW): every review file must declare '**Verdict:** PASS' or '**Verdict:** FAIL'.`
       );
     }
 
-    if (stdReport.verdict === 'PASS' && specReport.verdict === 'PASS') {
+    if (reports.every((r) => r.verdict === 'PASS')) {
       state.stage = 'PR';
       state.status = 'ACTIVE';
       state.history.push({
         at: new Date().toISOString(),
         event: 'REVIEW_PASSED',
         round,
+        axes,
         from: 'REVIEW',
         to: 'PR',
       });
@@ -1243,22 +1567,25 @@ export function advanceStage(rootDir, runId = 'latest') {
     const fixSlug = `${nextNum}-review-round-${round}-fixes.md`;
     const fixPath = path.join(runDir, 'tickets', fixSlug);
 
-    const combinedFindings = [
-      ...(stdReport.verdict === 'FAIL'
-        ? stdReport.findings.map((f) => `[Standards] ${f}`)
-        : []),
-      ...(specReport.verdict === 'FAIL' ? specReport.findings.map((f) => `[Spec] ${f}`) : []),
-    ];
+    const failed = reports.filter((r) => r.verdict === 'FAIL');
+    const label = (axis) => axis.charAt(0).toUpperCase() + axis.slice(1);
+    const combinedFindings = failed.flatMap((r) =>
+      r.findings.filter((f) => !/^(none|n\/a)\b/i.test(f)).map((f) => `[${label(r.axis)}] ${f}`)
+    );
     const criteriaList =
       combinedFindings.length > 0
         ? combinedFindings.map((f) => `- [ ] ${f}`).join('\n')
-        : `- [ ] Resolve all findings in reviews/round-${round}-standards.md and reviews/round-${round}-spec.md`;
+        : `- [ ] Resolve all findings in ${failed.map((r) => r.file).join(' and ')}`;
+    const links = reports.map((r) => `[round-${round}-${r.axis}.md](../${r.file})`).join(', ');
+    const fixConfig = loadConfig(rootDir);
+    const componentLine = (fixConfig.components || []).length > 1 ? '**Component:** all\n' : '';
 
     const fixTicketMd = `# ${nextNum}: Remediation for Review Round ${round}
 
-**What to build:** Resolve all findings flagged in Two-Axis Review Round ${round} ([round-${round}-standards.md](../reviews/round-${round}-standards.md) and [round-${round}-spec.md](../reviews/round-${round}-spec.md)).
+**What to build:** Resolve all findings flagged in Review Round ${round} (${links}).
 **Seam:** Existing seams from 02-spec.md
-**Blocked by:** None
+${componentLine}**Blocked by:** None
+**Test change:** not-required — review fixes may be refactors; add a test for any behavioural fix
 **Status:** ready-for-agent
 
 ## Acceptance criteria
@@ -1272,6 +1599,7 @@ ${criteriaList}
       at: new Date().toISOString(),
       event: 'REVIEW_FAILED_REMEDIATION_CREATED',
       round,
+      failed_axes: failed.map((r) => r.axis),
       remediation_ticket: nextNum,
       from: 'REVIEW',
       to: 'IMPLEMENT',
@@ -1354,7 +1682,16 @@ export function recordDecision(rootDir, runId, decisionText) {
  * Simple CLI argument parser.
  */
 // Flags that never take a value, so `init --afk my-slug` keeps `my-slug` as a positional.
-const BOOLEAN_FLAGS = new Set(['afk', 'check-all', 'allow-dirty', 'use-current-branch', 'help']);
+const BOOLEAN_FLAGS = new Set([
+  'afk',
+  'quick',
+  'check-all',
+  'allow-dirty',
+  'use-current-branch',
+  'accept-baseline',
+  'skip-baseline',
+  'help',
+]);
 
 function parseCliArgs(argv) {
   const positional = [];
@@ -1389,14 +1726,23 @@ function runCli() {
     switch (cmd) {
       case 'setup': {
         const cfg = setupFactory(rootDir, {
+          component: flags.component,
           language: flags.language,
+          prepareCmd: flags['prepare-cmd'],
           testCmd: flags['test-cmd'],
           typecheckCmd: flags['typecheck-cmd'],
           lintCmd: flags['lint-cmd'],
+          scopedTestCmd: flags['scoped-test-cmd'],
+          scopedTypecheckCmd: flags['scoped-typecheck-cmd'],
+          scopedLintCmd: flags['scoped-lint-cmd'],
           tracker: flags.tracker,
           baseBranch: flags['base-branch'],
           mode: flags.mode,
           maxReviewRounds: flags['max-review-rounds'],
+          strictness: flags.strictness,
+          securityReview: flags['security-review'],
+          ticketVerification: flags['ticket-verification'],
+          baseline: flags.baseline,
         });
         console.log(JSON.stringify(cfg, null, 2));
         break;
@@ -1413,8 +1759,20 @@ function runCli() {
           baseSha: flags.base,
           allowDirty: Boolean(flags['allow-dirty']),
           useCurrentBranch: Boolean(flags['use-current-branch']),
+          lane: flags.quick ? 'quick' : 'standard',
+          acceptBaseline: Boolean(flags['accept-baseline']),
+          skipBaseline: Boolean(flags['skip-baseline']),
         });
         console.log(JSON.stringify(res, null, 2));
+        break;
+      }
+      case 'detect': {
+        console.log(JSON.stringify(detectComponents(rootDir), null, 2));
+        break;
+      }
+      case 'verify': {
+        const components = flags.component ? String(flags.component).split(',') : null;
+        console.log(JSON.stringify(verifyRun(rootDir, positional[1] || 'latest', { components }), null, 2));
         break;
       }
       case 'list': {
@@ -1479,7 +1837,7 @@ function runCli() {
       }
       default:
         console.error(
-          `Unknown command '${cmd}'. Available commands: setup, init, list, status, frontier, claim-ticket, complete-ticket, advance, approve, record-decision`
+          `Unknown command '${cmd}'. Available commands: setup, detect, init, list, status, frontier, claim-ticket, complete-ticket, verify, advance, approve, record-decision`
         );
         process.exit(1);
     }

@@ -1,18 +1,46 @@
 {
   "name": "ai-software-factory",
-  "version": "1.0.0",
-  "description": "Reusable AI Software Factory skill and filesystem state engine for Antigravity",
+  "version": "2.0.0",
+  "description": "AI Software Factory: triage → spec & seams → TDD slices → parallel review → PR, across isolated sub-agents for Claude Code, Google Antigravity and Pi. Works with PHP, Python, Go, JS/TS and Rust backends, frontends, CLIs and monorepos.",
+  "keywords": [
+    "pi-package",
+    "claude-code",
+    "antigravity",
+    "agent-skills",
+    "tdd",
+    "code-review"
+  ],
   "type": "module",
   "bin": {
-    "install-factory": "./scripts/install-factory.mjs",
+    "ai-software-factory": "./scripts/install-factory.mjs",
     "factory-state": "./.agents/skills/factory/scripts/factory-state.mjs"
   },
+  "files": [
+    ".agents/",
+    ".claude/agents/",
+    "pi/",
+    "scripts/install-factory.mjs",
+    "README.md"
+  ],
+  "pi": {
+    "skills": [
+      "./.agents/skills"
+    ],
+    "prompts": [
+      "./pi/prompts/*.md"
+    ],
+    "extensions": [
+      "./pi/extensions/factory-guard.ts"
+    ]
+  },
   "scripts": {
-    "test": "node --test tests/*.test.mjs",
+    "build": "node scripts/build.mjs",
+    "build:check": "node scripts/build.mjs --check",
+    "test": "node --test",
     "factory:state": "node ./.agents/skills/factory/scripts/factory-state.mjs",
     "factory:install": "node ./scripts/install-factory.mjs"
   },
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=20.11.0"
   }
 }

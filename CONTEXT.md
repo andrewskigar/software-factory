@@ -2,16 +2,29 @@
 
 Canonical vocabulary used across the factory orchestrator, state engine, and sub-agents.
 
-- **Factory Run (`Run`)**: A single tracked execution of the software factory solving one problem, bug, or feature request, stored in `.factory/runs/<run-id>/`.
-- **Orchestrator**: The top-level `/factory` agent that reads disk state, dispatches stage sub-agents across context boundaries, enforces stage gates, and manages HITL checkpoints without writing production code itself.
-- **Stage**: One of the discrete phases of a Factory Run: `TRIAGE`, `SPEC`, `IMPLEMENT`, `REVIEW`, `PR`, `DONE`.
-- **Stage Gate**: The deterministic filesystem check (`factory-state.mjs advance`) verifying that the current stage's required artifact and completion criteria exist on disk before the run can transition to the next stage.
-- **HITL Checkpoint (`WAITING_FOR_HUMAN`)**: A deliberate pause in `interactive` mode where the Orchestrator surfaces an ambiguity (during `TRIAGE`) or presents the Spec and Test Seams (after `SPEC`) for human approval before autonomous execution continues.
-- **AFK Mode (`afk`)**: Autonomous execution mode where non-blocking HITL checkpoints (such as Spec approval) are bypassed unless a hard blocker (`BLOCKED_NEEDS_HUMAN`) is encountered.
-- **Agent Brief (`01-brief.md`)**: The durable contract produced by `triage-investigator` stating the category (`bug` or `enhancement`), verified reproduction/codebase status, current vs. desired behavior, key interfaces, acceptance criteria, and out-of-scope boundaries.
-- **Seam**: The public interface boundary at which a module's observable behavior can be tested without coupling to internal implementation details. Agreed in `02-spec.md` before any test is written.
-- **Tracer-Bullet Ticket (`tickets/NN-<slug>.md`)**: A single vertical slice cutting end-to-end through all necessary layers, sized for one fresh `slice-builder` context window, declaring its `Blocked by` edges, test seam, and verifiable acceptance criteria.
-- **Frontier**: The set of open, unclaimed Tracer-Bullet Tickets in a Factory Run whose `Blocked by` dependencies are all `done` and can therefore be worked immediately (in serial or parallel).
-- **SDLC Craftsmanship Directives**: The universal architectural and code-quality constraints enforced by `slice-builder` and audited by `standards-reviewer` across all languages: Rule of Three (knowledge DRY over syntactic WET), Functional Cohesion, Data Coupling (no boolean control flags or stamp coupling), Law of Demeter, Composition over Inheritance (`final` by default, zero Singletons), Strict Type Safety & Immutability, Guard Clauses & Exhaustive Pattern Matching, and Why-Only Commentary.
-- **Disclosed Language Pack (`references/languages/<lang>.md`)**: On-demand, language-specific craftsmanship and static analysis rules (`php.md`, `typescript-javascript.md`, `python.md`, `go.md`, `rust.md`) linked via `language_reference` in `.factory/config.json` and loaded only by `slice-builder` and `standards-reviewer`.
-- **Two-Axis Review**: Parallel, read-only evaluation of the run's diff along two independent axes—**Standards** (`standards-reviewer`: repo conventions, SDLC craftsmanship, language pack idioms, module depth, Fowler code smells) and **Spec** (`spec-reviewer`: requirement coverage, scope creep, test validity)—stored in `reviews/round-N-*.md`.
+- **Factory Run (`Run`)**: One tracked execution of the factory solving one problem, bug or feature, stored in `.factory/runs/<run-id>/`.
+- **Orchestrator**: The top-level `/factory` agent. It reads disk state, dispatches stage sub-agents, enforces stage gates and handles human checkpoints, without writing production code itself.
+- **Stage**: A phase of a run: `TRIAGE`, `SPEC`, `IMPLEMENT`, `REVIEW`, `PR`, `DONE`.
+- **Lane**: `standard` (all stages) or `quick` (SPEC skipped; the brief's acceptance criteria become a single ticket). Chosen at `init` with `--quick`.
+- **Stage Gate**: The check in code (`factory-state advance`) that a stage's required artifacts and criteria exist before the run may move on.
+- **HITL Checkpoint (`WAITING_FOR_HUMAN`)**: A deliberate pause in `interactive` mode for triage questions or spec approval.
+- **AFK Mode (`afk`)**: Autonomous execution. Checkpoints are skipped unless a hard blocker (`BLOCKED_NEEDS_HUMAN`) occurs.
+- **Component**: A part of the repository with its own folder, language, language version, frameworks, project type and verification commands (for example `backend` = Laravel in `backend/`, `frontend` = React in `frontend/`). Listed in `config.components`. A single-stack repo has one component.
+- **Project Type**: A component's kind: `backend`, `frontend`, `cli`, `library` or `unknown`. It decides which seams are appropriate and whether the security axis runs automatically.
+- **Strictness**: `greenfield` (apply the packs fully) or `brownfield` (match existing local style first; packs apply to new code where consistent). Detected from codebase size at setup.
+- **Baseline**: The result of running every component's checks on the untouched base commit at `init`. Checks that already fail are only gated on files the run changes (via scoped commands), or skipped, once the user accepts the baseline.
+- **Scoped Command**: A verification command limited to the run's changes, using `{files}` (changed files in the component) or `{base_sha}`.
+- **Agent Brief (`01-brief.md`)**: The triage contract: status, category, summary, component, seam, verified reproduction, current vs. desired behaviour, key interfaces, acceptance criteria, and out of scope.
+- **Seam**: The public boundary where a module's behaviour can be tested without coupling to internals. Chosen per project type (`references/seams.md`) and agreed in `02-spec.md` before any test is written.
+- **Tracer-Bullet Ticket (`tickets/NN-<slug>.md`)**: One vertical slice through all needed layers, sized for one fresh `slice-builder`, declaring its `**Seam:**`, `**Component:**` (required when there are several components), `**Blocked by:**` edges, optional `**Test change:** not-required — <reason>`, and acceptance criteria.
+- **Frontier**: The open tickets whose `Blocked by` dependencies are all done, so they can be worked now.
+- **Completion Gate**: `complete-ticket`. It accepts a ticket only if it is claimed, its criteria are ticked, the tree is clean, the commit is new on the run branch, a test file changed (unless `**Test change:** not-required`), and the ticket's component checks pass.
+- **Precedence**: The single order every agent follows when guidance conflicts: repo docs > existing code style > framework overlay > language pack > universal directives (`references/precedence.md`).
+- **Language Pack (`references/languages/<lang>.md`)**: Language idioms, split into sections by minimum version, applied according to the component's `language_version`.
+- **Framework Overlay (`references/frameworks/<name>.md`)**: Framework idioms that override the language pack and universal rules where they conflict (Laravel, Symfony, Django, FastAPI, React, Next.js, Vue, CLI).
+- **Review Axes**: Parallel, read-only reviews of the run's diff: **Standards** (conventions, packs, craftsmanship, smells), **Spec** (requirement coverage, test validity, scope, full verification), and optionally **Security**. Stored in `reviews/round-N-<axis>.md`.
+- **Harness**: The agent environment running the factory: Claude Code, Google Antigravity or Pi. The skill, state engine, packs and gates are shared; only sub-agent dispatch and guard wiring differ per harness.
+- **Access Level**: Each sub-agent's permission tier (`readonly`, `report`, `write`, `orchestrating`), declared once in its source and translated into each harness's tool names.
+- **Pi Runner (`pi-subagent.mjs`)**: Starts factory sub-agents under Pi, which has no native sub-agents, as isolated session-less `pi -p` processes with restricted tools.
+- **Plugin / Package**: Distribution forms. The Claude Code plugin (`plugin/`, listed in `.claude-plugin/marketplace.json`) and the Pi package (`package.json` → `"pi"`) ship the same skill. The installer (`scripts/install-factory.mjs`) copies it into a project or home folder for any mix of harnesses.
+- **Guard**: `factory-guard.mjs`, wired as a Claude Code or Antigravity `PreToolUse` hook or a Pi `tool_call` extension. It blocks force-pushes, base-branch pushes and `--no-verify`, and confines read-only reviewers to writing their reports.

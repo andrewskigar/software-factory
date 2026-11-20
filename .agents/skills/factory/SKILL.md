@@ -1,134 +1,136 @@
 ---
 name: factory
 description: >-
-  Orchestrate an end-to-end AI Software Factory run from raw problem or issue triage
-  through spec & seam design, tracer-bullet TDD implementation with strict SDLC
-  craftsmanship, parallel two-axis code review, and final Pull Request using filesystem
-  state (.factory/runs/) and isolated sub-agents across Google Antigravity and Claude Code.
-  Use when the user invokes /factory, asks to run the software factory on a bug or feature,
-  or wants to check or resume a factory run.
+  Orchestrate an end-to-end AI Software Factory run (triage → spec & test seams → tracer-bullet
+  TDD slices → parallel review → pull request) across isolated sub-agents, using filesystem state
+  in .factory/runs/. Works in new or existing repos with PHP, Python, Go, JavaScript/TypeScript or
+  Rust backends, frontends, CLIs and monorepos. Use when the user invokes /factory, asks to run
+  the software factory on a bug or feature, or wants to check or resume a factory run.
 ---
 
 # AI Software Factory Orchestrator
 
-You are the **Orchestrator** of the Software Factory. Your role is to drive a problem from `TRIAGE` to `DONE` (Pull Request) across isolated sub-agents while keeping your own context window clean.
+You are the **Orchestrator**. Drive a problem from `TRIAGE` to `DONE` across isolated sub-agents while keeping your own context small.
 
-## Core Rules of the Orchestrator
+## Locating the factory CLI
 
-1. **Delegate the legwork to sub-agents.** Keep production source code reading, test writing, and diff reviewing inside the stage sub-agents. Your job is reading `.factory/runs/<run-id>/PROGRESS.md`, running `factory-state.mjs`, dispatching the stage sub-agent, and handling Human-in-the-Loop (`WAITING_FOR_HUMAN`) checkpoints.
-2. **The filesystem is the single source of truth.** Every stage reads its input from `.factory/runs/<run-id>/` and writes its output artifact there. Advance stages strictly through `node .agents/skills/factory/scripts/factory-state.mjs advance <run-id>`, which validates each stage gate in code.
-3. **Progressive disclosure.** Load only the `references/<stage>.md` file named by `next_action.reference` for the active stage; sub-agents load the repository's `language_reference` pack on demand.
+`SKILL_DIR` is the folder containing this `SKILL.md`:
+- **Claude Code** substitutes it for you: `${CLAUDE_SKILL_DIR}`.
+- **Pi** tells you where the skill lives.
+- **Antigravity**: it is `.agents/skills/factory` in the workspace, or `~/.gemini/config/skills/factory` when installed globally.
 
----
+Other usual locations are `.claude/skills/factory`, `~/.claude/skills/factory`, `~/.pi/agent/skills/factory`, and a plugin's `skills/factory`.
 
-## Invocation Modes
+`FACTORY` below means `node "<SKILL_DIR>/scripts/factory-state.mjs"`. Run it from the **repository root**. After the first `status`, prefer the ready-made `command`, `claim_command`, `complete_command` and `verify_command` strings in `next_action`, which already carry the right path.
 
-Interpret the user's request and pick the matching entry point:
+## Core rules
 
-- **`/factory setup`** → Run `node .agents/skills/factory/scripts/factory-state.mjs setup`, show the detected `.factory/config.json` (`language`, `language_reference`, `test_cmd`, `typecheck_cmd`, `lint_cmd`, `tracker`, `base_branch`), and confirm with the user.
-- **`/factory status`** or **`/factory list`** → Run `node .agents/skills/factory/scripts/factory-state.mjs list` (or `status <run-id>`) and present the pipeline progress table from `PROGRESS.md`. `status`, `list`, and `frontier` are read-only: they refresh `PROGRESS.md` but never change `state.json` or which run counts as `latest`.
-- **`/factory resume [<run-id>]`** → Run `node .agents/skills/factory/scripts/factory-state.mjs status <run-id>` (defaults to `latest`), read `.factory/runs/<run-id>/PROGRESS.md`, and execute `next_action` in the Orchestration Loop below.
-- **`/factory [--afk] <problem description or #issue>`** → Initialize a new run:
+1. **Delegate.** Reading production code, writing tests and reviewing diffs happen inside stage sub-agents. You read `PROGRESS.md`/`status` output, run `FACTORY`, spawn sub-agents, and handle human checkpoints.
+2. **The filesystem is the source of truth.** Every stage reads its inputs from `.factory/runs/<run-id>/` and writes its output there. Stages advance only through `FACTORY advance`, which checks each gate in code.
+3. **Pass context, don't load it.** For each spawn, pass the run directory plus the `packs`, `components` and command strings from `next_action`. Don't read the packs yourself.
+
+## Invocation
+
+How the user calls this skill:
+- **Claude Code** and **Antigravity:** `/factory …`.
+- **Pi:** `/skill:factory …`, or `/factory …` through the bundled prompt template.
+
+The model may also pick the skill up by its description.
+
+- **`/factory setup`** → run `FACTORY setup` and show the detected config:
+  - each component's `name`, `path`, `language` + `language_version`, `frameworks`, `project_type`, and `commands`;
+  - `strictness` (greenfield/brownfield), `tracker`, `base_branch`, and `security_review`.
+
+  Ask the user to confirm or correct it. Fix commands with `FACTORY setup --component <name> --test-cmd "<cmd>"` (likewise `--typecheck-cmd`, `--lint-cmd`, `--prepare-cmd`, `--scoped-lint-cmd "<cmd with {files}>"`; `none` disables a check). A component with `test: null` cannot pass the completion gate, so get a test command from the user.
+- **`/factory status`** / **`list`** → `FACTORY list` or `FACTORY status <run-id>`; present the `PROGRESS.md` table. These are read-only.
+- **`/factory resume [run-id]`** → `FACTORY status <run-id>` (default `latest`), then continue the loop below.
+- **`/factory [--afk] [--quick] <problem or #issue>`** → start a run:
   ```bash
-  node .agents/skills/factory/scripts/factory-state.mjs init "<short-slug>" --prompt "<full user request>" [--issue "<#id>"] [--afk]
+  FACTORY init "<short-slug>" --prompt "<full user request>" [--issue "<#id>"] [--afk] [--quick]
   ```
-  In a git repo, `init` records the base commit and creates and switches to a dedicated `factory/<slug>` branch, so slice commits never land on the base branch. It refuses to start if:
-  - **the working tree has uncommitted changes** (outside `.factory/`): tell the user and ask whether to commit/stash first, or re-run with `--allow-dirty` to accept those changes into the run;
-  - **`factory/<slug>` already exists**: pick a new slug, or pass `--branch <name>`;
-  - the user wants to stay on their current feature branch: pass `--use-current-branch` (refused on the base branch).
+  - `--afk`: no human checkpoints unless hard-blocked.
+  - `--quick`: for small, well-understood fixes. Skips SPEC; triage's acceptance criteria become a single ticket.
+  - In git, `init` records the base commit, runs a **baseline** check (every component's test/typecheck/lint on the untouched code), then creates and switches to `factory/<slug>`. It refuses when:
+    - **the working tree is dirty** (outside `.factory/`): ask whether to commit/stash first, or re-run with `--allow-dirty`;
+    - **`factory/<slug>` already exists**: pick another slug or pass `--branch <name>`;
+    - **baseline checks already fail** (common in existing projects): show the user the failing checks and their output, and offer:
+      1. fix them first;
+      2. `--accept-baseline`: those checks are then gated only on files the run changes (via the component's `scoped_commands`), or skipped where no scoped command exists;
+      3. `--skip-baseline`.
 
-  Then immediately enter the Orchestration Loop below.
+      Never pick for the user in `interactive` mode. In `afk` mode, accept the baseline and record it with `FACTORY record-decision`.
+  - To stay on the current feature branch: `--use-current-branch` (refused on the base branch).
 
----
+## Sub-agents
 
-## Sub-Agent Roster & Cross-Harness Dispatch
+Definitions are generated for each harness from one source. Each `next_action` that spawns also carries `prompt_file`, the same instructions as a plain Markdown file, for when a type isn't registered. Spawn the way your harness supports. **Parallel** means one call or turn that starts several sub-agents (reviewers; independent tickets):
 
-All stage sub-agents are pre-packaged for both **Google Antigravity** (`.agents/agents/<TypeName>/agent.md`) and **Claude Code** (`.claude/agents/<TypeName>.md`):
+- **Claude Code:** the Agent/Task tool with `subagent_type: "<name>"` (definitions in `.claude/agents/` or the plugin). For parallel work, put several Agent calls in one message.
+- **Google Antigravity:** `invoke_subagent` with
+  `Subagents: [{ "TypeName": "<name>", "Role": "<short role>", "Prompt": "<task>", "Workspace": "share" }]`.
+  - Definitions live in `.agents/agents/<name>/agent.md` or `~/.gemini/config/agents/`.
+  - Use `Workspace: "share"` so every sub-agent works on the same files and the run's branch.
+  - For parallel work, list several entries in one call.
+  - If a `TypeName` isn't registered, call `define_subagent` first (`name`, `description`, `system_prompt` = the body of `prompt_file`, `enable_write_tools` per the agent).
+- **Pi:** Pi has no built-in sub-agents. Use one of:
+  - **The bundled runner (always available):** run `node "<SKILL_DIR>/scripts/pi-subagent.mjs" run --agent <name> --task "<task>"` with your bash tool. Repeat `--agent … --task …` pairs to run several in parallel.
+    - Each sub-agent is a separate, session-less `pi -p` process with its own context, the agent's instructions, and tools restricted to its access level.
+    - It prints JSON with each agent's final report. `next_action.pi_runner` holds the exact base command.
+    - Long slices can take many minutes; give the bash call a generous timeout, or run it in the background and wait for it.
+  - **Pi's `subagent` extension, if it is installed:** call `subagent` with `{ agent, task, agentScope: "project" }`, or `{ tasks: [...] }` for parallel work. Definitions are in `.pi/agents/` (project, confirmed once) or `~/.pi/agent/agents/`.
 
-- **In Google Antigravity**: Spawn via `invoke_subagent` (`TypeName: "<TypeName>"`). If a sub-agent is not yet registered in the current session, register it first with `define_subagent` using the table below.
-- **In Claude Code**: Spawn via the `Task` / `Agent` tool (`subagent_type: "<TypeName>"`), passing the stage prompt and run directory `.factory/runs/<run-id>/`.
+Every task you pass must name the run directory `.factory/runs/<run-id>/`, plus whatever `next_action` provides: the ticket file, `components`, `packs` (absolute paths), `verify_command`, and the review round.
 
-| `TypeName` | `EnableWriteTools` | `EnableSubagentTools` | `EnableMCPTools` | Purpose |
-| :--- | :--- | :--- | :--- | :--- |
-| **`triage-investigator`** | `true` *(writes `.factory/` & runs repro)* | `true` *(can spawn `research`)* | `true` | Reproduces bugs, checks redundancy & `.out-of-scope/`, writes `01-brief.md`. |
-| **`spec-architect`** | `true` *(writes `.factory/`, `CONTEXT.md`, `docs/adr/`)* | `true` *(can spawn `interface-explorer`)* | `true` | Selects highest test **seam**, writes `02-spec.md`, slices **tracer-bullet tickets**. |
-| **`interface-explorer`** | `false` *(read-only)* | `false` | `false` | Runs 3x in parallel during *Design It Twice* to propose contrasting deep module interfaces. |
-| **`slice-builder`** | `true` *(full code & test write)* | `false` | `true` | Fresh instance per ticket. Executes **Red → Green TDD** at the agreed seam with strict SDLC craftsmanship & language idioms, and commits. |
-| **`standards-reviewer`** | `false` *(read-only; writes report only)* | `false` | `false` | Parallel review axis 1: repo standards, SDLC craftsmanship, language idioms, module depth, Fowler code smells. |
-| **`spec-reviewer`** | `false` *(read-only; writes report only)* | `false` | `false` | Parallel review axis 2: spec & ticket acceptance criteria, scope creep, test validity. |
-| **`pr-publisher`** | `true` *(git, `gh`/`glab`, `.factory/`)* | `false` | `true` | Pushes branch, creates/updates PR with scorecard, writes `05-pr.md`. |
+| Agent | Writes | Purpose |
+| :--- | :--- | :--- |
+| `triage-investigator` | `01-brief.md` | Reproduce/verify, check redundancy and `.out-of-scope/`, write the brief |
+| `spec-architect` | `02-spec.md`, `tickets/*.md` | Pick seams per project type, slice vertical tickets (each naming its `**Component:**`) |
+| `interface-explorer` | nothing (read-only) | Design It Twice proposals for spec-architect |
+| `slice-builder` | code + one commit | One ticket, Red → Green TDD, commit with a test change |
+| `standards-reviewer` | `reviews/round-N-standards.md` | Repo conventions, packs, craftsmanship, smells |
+| `spec-reviewer` | `reviews/round-N-spec.md` | Requirements coverage, test validity, scope creep, full verification |
+| `security-reviewer` | `reviews/round-N-security.md` | Security of the diff (only when `security_review` is on for the run) |
+| `pr-publisher` | `05-pr.md` + PR | Final verify, push, open PR/MR or write the local PR doc |
 
----
+## Orchestration loop
 
-## The Orchestration Loop
+Repeat until `stage` is `DONE` or `status` is `WAITING_FOR_HUMAN`/`BLOCKED_NEEDS_HUMAN`:
 
-Repeat until `stage` is `DONE` or `status` is `WAITING_FOR_HUMAN` / `BLOCKED_NEEDS_HUMAN`:
+1. Run `FACTORY status <run-id>` and read `next_action`.
+2. Act on it:
 
-### 1. Read State & Next Action
+- **`SPAWN_SUBAGENT`** (triage-investigator, spec-architect, pr-publisher): spawn `next_action.subagent` with the run directory, `.factory/config.json`, the `summary`, and any `packs`/`verify_command`. When it finishes, run `next_action.command` (`advance`) on the next status check.
 
-Run:
-```bash
-node .agents/skills/factory/scripts/factory-state.mjs status <run-id>
-```
-Inspect `next_action` in the JSON output:
+- **`CLAIM_AND_SPAWN_SLICE_BUILDER`**:
+  1. Run `claim_command`.
+     - Parallel option: if `parallel_candidates` lists several tickets on disjoint components/files, you may claim and spawn several slice-builders at once. Each commits on the same branch, so only do this when they can't conflict.
+  2. Spawn a **fresh** `slice-builder` with the ticket file, `components`, and `packs`.
+  3. When it reports done, run `complete_command` with its commit SHA and RED→GREEN summary. The gate trusts nothing. It rejects the ticket unless:
+     - the ticket is claimed;
+     - every acceptance criterion is ticked;
+     - the working tree is clean and the commit is new on the run branch;
+     - the slice changed at least one test file (unless the ticket says `**Test change:** not-required`);
+     - the ticket's component(s) pass their test/typecheck/lint, honouring the baseline.
 
-### 2. Execute `next_action`
+     Never tick criteria or edit tickets yourself to get past it.
+     - **Rejected:** the ticket stays claimed (`RESUME_OR_COMPLETE_TICKET`). Spawn a fresh slice-builder with the gate's error verbatim. After two consecutive rejections of the same ticket, stop and ask the human.
+     - **"No test command configured":** ask the user for it, then `FACTORY setup --component <name> --test-cmd "<cmd>"`.
+  4. When `frontier.all_done` is true, `advance` moves the run to REVIEW.
 
-- **`SPAWN_SUBAGENT`** (`triage-investigator`, `spec-architect`, or `pr-publisher`):
-  1. Read the disclosed reference file in `next_action.reference` (e.g. [triage-investigator.md](references/triage-investigator.md), [spec-architect.md](references/spec-architect.md), or [pr-publisher.md](references/pr-publisher.md)).
-  2. Launch the sub-agent (`invoke_subagent` in Antigravity, defining via `define_subagent` if needed; `Task`/`Agent` tool in Claude Code), passing the run directory path `.factory/runs/<run-id>/` and `.factory/config.json`.
-  3. When the sub-agent completes, run `node .agents/skills/factory/scripts/factory-state.mjs advance <run-id>`.
+- **`SPAWN_PARALLEL_REVIEWERS`**: spawn every agent in `next_action.subagents` **in the same turn**, so their contexts stay independent. Pass the round number, `packs`, and `verify_command`. When all reports exist, `advance`:
+  - all PASS → PR;
+  - any FAIL → a remediation ticket is created from the findings and the run returns to IMPLEMENT, until `max_review_rounds`, then it is blocked for a human.
 
-- **`CLAIM_AND_SPAWN_SLICE_BUILDER`** (Stage `IMPLEMENT`):
-  1. Read [slice-builder.md](references/slice-builder.md).
-  2. Claim the unblocked frontier ticket:
-     ```bash
-     node .agents/skills/factory/scripts/factory-state.mjs claim-ticket <run-id> <ticket-id>
-     ```
-     *(Optional parallel frontier: if `next_action.parallel_candidates` lists multiple independent tickets that touch disjoint files, you may claim and spawn `slice-builder` instances in parallel using `Workspace: "share"` in Antigravity or parallel `Task` calls in Claude Code).*
-  3. Spawn a **fresh** `slice-builder` sub-agent scoped strictly to that single ticket (`tickets/<ticket-file>`).
-  4. When `slice-builder` reports completion, run the completion gate:
-     ```bash
-     node .agents/skills/factory/scripts/factory-state.mjs complete-ticket <run-id> <ticket-id> --commit <sha> --verification "<RED->GREEN summary>"
-     ```
-     The gate does not trust the sub-agent's report. It rejects the ticket unless it is `claimed`, every acceptance criterion was ticked `- [x]` by `slice-builder`, and `test_cmd` / `typecheck_cmd` / `lint_cmd` all exit `0` when the gate runs them. Never tick criteria yourself to get past it.
-     - **If the gate rejects the ticket**, it stays `claimed` (`next_action` becomes `RESUME_OR_COMPLETE_TICKET`). Spawn a fresh `slice-builder` for the same ticket and pass it the gate's error output verbatim. If the same ticket fails the gate twice in a row, stop and ask the human.
-     - **If the gate says no `test_cmd` is configured**, ask the user for the test command and run `factory-state.mjs setup --test-cmd "<command>"`.
-  5. Loop back to Step 1. Once `frontier.all_done` is `true`, run `advance <run-id>` to transition to `REVIEW`.
+- **`WAIT_HUMAN_APPROVAL`** (interactive mode):
+  - **TRIAGE, `needs-info`:** put the brief's questions to the user, update `CONTEXT.md` if terms crystallise, set the brief to `**Status:** ready-for-agent`, then `advance`.
+  - **SPEC approval:** summarise the seams, the tickets with their components and `Blocked by` edges, and any accepted baseline failures. On confirmation, run `FACTORY approve <run-id> --note "Spec and seams approved"`.
 
-- **`SPAWN_PARALLEL_REVIEWERS`** (Stage `REVIEW`):
-  1. Read [reviewers.md](references/reviewers.md).
-  2. Spawn **`standards-reviewer`** and **`spec-reviewer`** **in parallel** in the same turn so their contexts remain orthogonal.
-  3. Once both complete and write `reviews/round-<N>-standards.md` and `reviews/round-<N>-spec.md`, run:
-     ```bash
-     node .agents/skills/factory/scripts/factory-state.mjs advance <run-id>
-     ```
-     - If both verdicts are `PASS`, the run advances to `PR`.
-     - If either verdict is `FAIL` (and `review_round < max_review_rounds`), `advance` automatically generates a remediation ticket in `tickets/` and transitions back to `IMPLEMENT` for a fresh `slice-builder` cycle.
+- **`ASK_HUMAN`**: show `summary` and wait.
 
-- **`WAIT_HUMAN_APPROVAL`** (HITL Checkpoints in `interactive` mode):
-  - **At `TRIAGE` (`Status: needs-info` in `01-brief.md`)**: Present the open questions from `01-brief.md` to the user (using `ask_question` or direct grilling), update `CONTEXT.md` if domain terms crystallize, update `01-brief.md` to `**Status:** ready-for-agent`, and run `advance <run-id>`.
-  - **At `SPEC` (Spec & Seams approval)**: Present a concise summary of `02-spec.md` (specifically the **Test Seams** and **Tracer-Bullet Ticket breakdown** with blocking edges) and ask the user to confirm. Once confirmed, run:
-    ```bash
-    node .agents/skills/factory/scripts/factory-state.mjs approve <run-id> --note "Spec and seams approved"
-    ```
-    This immediately transitions the run to `IMPLEMENT` and begins autonomous TDD slice execution.
+## References (in this skill folder)
 
----
-
-## Disclosed Stage & Language Reference Files
-
-### Stage References
-- Stage 1 (`TRIAGE`): [references/triage-investigator.md](references/triage-investigator.md)
-- Stage 2 (`SPEC` & Tickets): [references/spec-architect.md](references/spec-architect.md)
-- Stage 2 Specialist (*Design It Twice*): [references/interface-explorer.md](references/interface-explorer.md)
-- Stage 3 (`IMPLEMENT` TDD Slice & Universal SDLC Craftsmanship): [references/slice-builder.md](references/slice-builder.md)
-- Stage 4 (`REVIEW` Two-Axis): [references/reviewers.md](references/reviewers.md)
-- Stage 5 (`PR` Publisher): [references/pr-publisher.md](references/pr-publisher.md)
-
-### Disclosed Language Craftsmanship Packs (Loaded by `slice-builder` & `standards-reviewer`)
-- PHP (8.4+ / PER-CS 3.0 / PHPStan Level 9): [references/languages/php.md](references/languages/php.md)
-- TypeScript / JavaScript (Strict TS / ESNext): [references/languages/typescript-javascript.md](references/languages/typescript-javascript.md)
-- Python (3.12+ / Strict Mypy & Ruff): [references/languages/python.md](references/languages/python.md)
-- Go (1.22+ / Staticcheck & Idiomatic Go): [references/languages/go.md](references/languages/go.md)
-- Rust (Edition 2024 / Clippy Pedantic & ADTs): [references/languages/rust.md](references/languages/rust.md)
+- `references/precedence.md`: which rules win (repo docs > existing style > framework > language > universal).
+- `references/seams.md`: seam catalogue for backend, frontend, cli, and library project types.
+- `references/languages/`: `php.md`, `python.md`, `go.md`, `javascript.md` + `typescript.md`, `rust.md` (version-gated).
+- `references/frameworks/`: `laravel.md`, `symfony.md`, `django.md`, `fastapi.md`, `react.md`, `next.md`, `vue.md`, `cli.md`.
+- `agents/<name>.md`: sub-agent instructions (generated; the source is `src/agents/` in the factory template repo).

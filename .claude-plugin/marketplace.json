@@ -1,0 +1,11 @@
+{
+  "name": "software-factory",
+  "owner": { "name": "Software Factory maintainers" },
+  "plugins": [
+    {
+      "name": "software-factory",
+      "source": "./plugin",
+      "description": "Triage → spec & seams → TDD slices → parallel review → PR, across isolated sub-agents. PHP, Python, Go, JS/TS, Rust; backend, frontend, CLI, monorepos."
+    }
+  ]
+}
