@@ -17,6 +17,7 @@ import {
   resolveRunDir,
   verifyRun,
 } from '../.agents/skills/factory/scripts/factory-state.mjs';
+import { driveToImplement, ticket, tickCriteria } from './support.mjs';
 
 const PASS = 'node -e "process.exit(0)"';
 const FAIL = 'node -e "console.error(\'old lint debt\'); process.exit(1)"';
@@ -70,34 +71,13 @@ const component = (name, p, commands, scoped = {}) => ({
 const BRIEF = '**Status:** ready-for-agent\n**Summary:** Round discounts half-even\n**Seam:** `applyDiscount(cart)`\n**Desired behavior:** X\n**Acceptance criteria:**\n- [ ] rounds 2.345 to 2.34\n- [ ] rounds 2.355 to 2.36\n';
 const SPEC = '## Testing Decisions\n- **Seam:** `applyDiscount`\n';
 
-function ticket(id, { component: comp, blockedBy = 'None', extra = '' } = {}) {
-  return `# ${id}: Slice ${id}\n\n**What to build:** x\n**Seam:** \`fn\`\n${comp ? `**Component:** ${comp}\n` : ''}**Blocked by:** ${blockedBy}\n${extra}**Status:** ready-for-agent\n\n## Acceptance criteria\n- [ ] works\n`;
-}
-
-/** Drive an AFK run to IMPLEMENT with the given tickets. */
-function toImplement(repo, tickets, initOptions = {}) {
-  const run = initRun(repo, { slug: 'gate', prompt: 'p', mode: 'afk', ...initOptions });
-  const runDir = resolveRunDir(repo, run.run_id);
-  write(runDir, '01-brief.md', BRIEF);
-  advanceStage(repo, run.run_id);
-  write(runDir, '02-spec.md', SPEC);
-  for (const [file, md] of Object.entries(tickets)) write(runDir, `tickets/${file}`, md);
-  const st = advanceStage(repo, run.run_id);
-  assert.equal(st.stage, 'IMPLEMENT');
-  return { runId: run.run_id, runDir };
-}
-
-function tick(runDir, file) {
-  const p = path.join(runDir, 'tickets', file);
-  fs.writeFileSync(p, fs.readFileSync(p, 'utf8').replace(/- \[ \]/g, '- [x]'));
-}
 
 test('gate: rejects a dirty tree, a commit that is not new, and a slice without a test change', (t) => {
   const repo = makeRepo(t);
   writeConfig(repo, [component('root', '.', {})]);
-  const { runId, runDir } = toImplement(repo, { '01-a.md': ticket('01') });
+  const { runId, runDir } = driveToImplement(repo, { '01-a.md': ticket('01') });
   claimTicket(repo, runId, '01');
-  tick(runDir, '01-a.md');
+  tickCriteria(runDir, '01-a.md');
 
   // Nothing committed yet: HEAD is the base commit.
   assert.throws(() => completeTicket(repo, runId, '01'), /already part of the base/);
@@ -116,11 +96,11 @@ test('gate: rejects a dirty tree, a commit that is not new, and a slice without 
 test('gate: a ticket marked "Test change: not-required" passes without a test file', (t) => {
   const repo = makeRepo(t);
   writeConfig(repo, [component('root', '.', {})]);
-  const { runId, runDir } = toImplement(repo, {
+  const { runId, runDir } = driveToImplement(repo, {
     '01-a.md': ticket('01', { extra: '**Test change:** not-required — dependency bump only\n' }),
   });
   claimTicket(repo, runId, '01');
-  tick(runDir, '01-a.md');
+  tickCriteria(runDir, '01-a.md');
   commitFiles(repo, { 'package.json': '{}' });
   assert.equal(completeTicket(repo, runId, '01').ticket_summary.done, 1);
 });
@@ -128,14 +108,14 @@ test('gate: a ticket marked "Test change: not-required" passes without a test fi
 test('gate: the test-change check only looks at commits since the previous completed ticket', (t) => {
   const repo = makeRepo(t);
   writeConfig(repo, [component('root', '.', {})]);
-  const { runId, runDir } = toImplement(repo, { '01-a.md': ticket('01'), '02-b.md': ticket('02', { blockedBy: '01' }) });
+  const { runId, runDir } = driveToImplement(repo, { '01-a.md': ticket('01'), '02-b.md': ticket('02', { blockedBy: '01' }) });
   claimTicket(repo, runId, '01');
-  tick(runDir, '01-a.md');
+  tickCriteria(runDir, '01-a.md');
   commitFiles(repo, { 'tests/a.test.js': 'a\n', 'src/a.js': 'a\n' });
   completeTicket(repo, runId, '01');
 
   claimTicket(repo, runId, '02');
-  tick(runDir, '02-b.md');
+  tickCriteria(runDir, '02-b.md');
   commitFiles(repo, { 'src/b.js': 'b\n' });
   assert.throws(() => completeTicket(repo, runId, '02'), /is a test file/);
 });
@@ -166,7 +146,7 @@ test('components: SPEC gate requires **Component:** in a multi-component repo; t
   assert.deepEqual(status.next_action.components, ['backend']);
 
   claimTicket(repo, run.run_id, '01');
-  tick(runDir, '01-a.md');
+  tickCriteria(runDir, '01-a.md');
   commitFiles(repo, { 'backend/tests/a.test.js': 'a\n' });
   const done = completeTicket(repo, run.run_id, '01');
   const last = done.history.at(-1);
@@ -192,13 +172,13 @@ test('baseline: init refuses when checks already fail, and --accept-baseline gat
   assert.throws(() => initRun(repo, { slug: 'b1', prompt: 'p', mode: 'afk' }), /already fail[\s\S]*root:lint[\s\S]*--accept-baseline/);
   assert.equal(git(repo, 'branch', '--show-current'), 'master', 'a refused init must not create the run branch');
 
-  const { runId, runDir } = toImplement(repo, { '01-a.md': ticket('01') }, { acceptBaseline: true });
+  const { runId, runDir } = driveToImplement(repo, { '01-a.md': ticket('01') }, { acceptBaseline: true });
   const st = getRunStatus(repo, runId);
   assert.deepEqual(st.baseline.failing.sort(), ['root:lint', 'root:typecheck']);
   assert.match(fs.readFileSync(path.join(runDir, 'PROGRESS.md'), 'utf8'), /Baseline/);
 
   claimTicket(repo, runId, '01');
-  tick(runDir, '01-a.md');
+  tickCriteria(runDir, '01-a.md');
   commitFiles(repo, { 'src/feature.js': 'x\n', 'tests/feature.test.js': 't\n' });
   const done = completeTicket(repo, runId, '01');
   const last = done.history.at(-1);
@@ -218,9 +198,9 @@ test('ticket_verification "scoped" uses scoped commands for tickets but verify s
     [{ ...component('root', '.', { test: PASS }), scoped_commands: { test: `${PASS} {files}` } }],
     { ticket_verification: 'scoped' }
   );
-  const { runId, runDir } = toImplement(repo, { '01-a.md': ticket('01') });
+  const { runId, runDir } = driveToImplement(repo, { '01-a.md': ticket('01') });
   claimTicket(repo, runId, '01');
-  tick(runDir, '01-a.md');
+  tickCriteria(runDir, '01-a.md');
   commitFiles(repo, { 'tests/a.test.js': 'a\n' });
   const done = completeTicket(repo, runId, '01');
   assert.equal(done.history.at(-1).verified[0].mode, 'scoped');
@@ -250,9 +230,9 @@ test('quick lane: TRIAGE goes straight to IMPLEMENT with one ticket built from t
 test('security axis: REVIEW waits for the security report and a security FAIL becomes remediation', (t) => {
   const repo = makeRepo(t);
   writeConfig(repo, [{ ...component('api', '.', {}), project_type: 'backend' }], { security_review: 'auto' });
-  const { runId, runDir } = toImplement(repo, { '01-a.md': ticket('01') });
+  const { runId, runDir } = driveToImplement(repo, { '01-a.md': ticket('01') });
   claimTicket(repo, runId, '01');
-  tick(runDir, '01-a.md');
+  tickCriteria(runDir, '01-a.md');
   commitFiles(repo, { 'tests/a.test.js': 'a\n' });
   completeTicket(repo, runId, '01');
   const review = advanceStage(repo, runId);
@@ -277,7 +257,7 @@ test('security axis: REVIEW waits for the security report and a security FAIL be
 test('next_action gives sub-agents absolute prompt and pack paths that exist', (t) => {
   const repo = makeRepo(t);
   writeConfig(repo, [{ ...component('web', '.', {}), language: 'typescript', frameworks: ['react'], project_type: 'frontend' }]);
-  const { runId } = toImplement(repo, { '01-a.md': ticket('01') });
+  const { runId } = driveToImplement(repo, { '01-a.md': ticket('01') });
   const action = getRunStatus(repo, runId).next_action;
   assert.equal(action.action, 'CLAIM_AND_SPAWN_SLICE_BUILDER');
   assert.ok(fs.existsSync(action.prompt_file), action.prompt_file);

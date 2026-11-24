@@ -11,6 +11,8 @@ import {
   packsFor,
 } from './lib/detect.mjs';
 import { captureBaseline, isTestFile, runVerification, selectComponents } from './lib/verify.mjs';
+import { readCheckboxes, readField, readList } from './lib/fields.mjs';
+import { openTickets } from './lib/tickets.mjs';
 
 export { detectComponents, SKILL_DIR } from './lib/detect.mjs';
 export { normalizeCommandForPlatform, runVerification, captureBaseline } from './lib/verify.mjs';
@@ -310,10 +312,9 @@ function resolveSecurityReview(config) {
   return (config.components || []).some((c) => c.project_type === 'backend');
 }
 
-/** Components a ticket targets: its **Component:** field, the only component, or all of them. */
-function ticketComponents(ticket, config) {
-  if (ticket.components && ticket.components.length > 0) return ticket.components;
-  return (config.components || []).length === 1 ? [config.components[0].name] : ['all'];
+/** A run's tickets, knowing the repo's Component names (for each ticket's Component fallback). */
+function ticketsOf(runDir, config) {
+  return openTickets(runDir, { components: (config?.components || []).map((c) => c.name) });
 }
 
 /** Absolute paths of the packs an agent must read for the given components. */
@@ -379,192 +380,6 @@ export function resolveRunDir(rootDir, runId) {
     return path.join(runsRoot, matches[0].name);
   }
   throw new Error(`Factory run '${runId}' not found in ${runsRoot}.`);
-}
-
-/**
- * Parse a single ticket markdown file from .factory/runs/<runId>/tickets/<file>.md.
- */
-export function parseTicketFile(filePath) {
-  const raw = fs.readFileSync(filePath, 'utf8');
-  const fileName = path.basename(filePath);
-  const idMatch =
-    raw.match(/^#\s+([0-9a-zA-Z_-]+)\s*:\s*(.+)$/m) ||
-    fileName.match(/^([0-9]+)-(.+)\.md$/);
-
-  const id = idMatch ? idMatch[1].trim() : fileName.replace(/\.md$/, '');
-  const title = idMatch ? idMatch[2].trim() : fileName.replace(/\.md$/, '');
-
-  const statusMatch = raw.match(/^\*\*Status:\*\*\s*(.+)$/im) || raw.match(/^Status:\s*(.+)$/im);
-  const statusRaw = statusMatch ? statusMatch[1].trim().toLowerCase() : 'ready-for-agent';
-
-  const blockedMatch =
-    raw.match(/^\*\*Blocked by:\*\*\s*(.+)$/im) || raw.match(/^Blocked by:\s*(.+)$/im);
-  const blockedRaw = blockedMatch ? blockedMatch[1].trim() : 'None';
-
-  let blockedBy = [];
-  if (blockedRaw && !/^(none|n\/a|-|nothing)/i.test(blockedRaw)) {
-    blockedBy = blockedRaw
-      .split(/[,;]+/)
-      .map((tok) => {
-        const m = tok.trim().match(/^#?([0-9]{2,}|[0-9a-zA-Z_-]+)/);
-        return m ? m[1] : tok.trim();
-      })
-      .filter(Boolean);
-  }
-
-  const seamMatch = raw.match(/^\*\*Seam:\*\*\s*(.+)$/im) || raw.match(/^Seam:\s*(.+)$/im);
-  const seam = seamMatch ? seamMatch[1].trim() : null;
-
-  const commitMatch = raw.match(/^\*\*Commit:\*\*\s*(.+)$/im) || raw.match(/^Commit:\s*(.+)$/im);
-  const commit = commitMatch ? commitMatch[1].trim() : null;
-
-  const componentMatch =
-    raw.match(/^\*\*Components?:\*\*\s*(.+)$/im) || raw.match(/^Components?:\s*(.+)$/im);
-  const components = componentMatch
-    ? componentMatch[1]
-        .split(/[,;]+/)
-        .map((c) => c.trim().replace(/`/g, ''))
-        .filter(Boolean)
-    : [];
-
-  const testChangeMatch =
-    raw.match(/^\*\*Test change:\*\*\s*(.+)$/im) || raw.match(/^Test change:\s*(.+)$/im);
-  const testChangeRequired = !(testChangeMatch && /^(not[- ]required|none|no\b|optional)/i.test(testChangeMatch[1].trim()));
-
-  const unchecked = [...raw.matchAll(/^\s*-\s*\[\s\]\s+(.+)$/gm)].map((m) => m[1].trim());
-  const checked = [...raw.matchAll(/^\s*-\s*\[[xX]\]\s+(.+)$/gm)].map((m) => m[1].trim());
-
-  let normalizedStatus = 'ready-for-agent';
-  if (['done', 'resolved', 'completed', 'closed'].includes(statusRaw)) {
-    normalizedStatus = 'done';
-  } else if (['claimed', 'in-progress', 'in_progress', 'active'].includes(statusRaw)) {
-    normalizedStatus = 'claimed';
-  }
-
-  return {
-    id,
-    title,
-    file: fileName,
-    path: filePath,
-    status: normalizedStatus,
-    blocked_by: blockedBy,
-    seam,
-    commit,
-    components,
-    test_change_required: testChangeRequired,
-    criteria_total: unchecked.length + checked.length,
-    criteria_checked: checked.length,
-    criteria_unchecked: unchecked,
-  };
-}
-
-/**
- * Load all tickets in a run directory and verify there are no dependency cycles.
- */
-export function loadTickets(runDir) {
-  const ticketsDir = path.join(runDir, 'tickets');
-  if (!fs.existsSync(ticketsDir)) return [];
-
-  const files = fs
-    .readdirSync(ticketsDir)
-    .filter((f) => f.endsWith('.md'))
-    .sort();
-
-  const tickets = files.map((f) => parseTicketFile(path.join(ticketsDir, f)));
-  const byId = new Map(tickets.map((t) => [t.id, t]));
-
-  // Detect circular dependencies
-  for (const t of tickets) {
-    const visited = new Set();
-    const stack = [...t.blocked_by];
-    while (stack.length > 0) {
-      const depId = stack.pop();
-      if (depId === t.id) {
-        throw new Error(`Circular ticket dependency detected involving ticket '${t.id}'.`);
-      }
-      if (!visited.has(depId)) {
-        visited.add(depId);
-        const depTicket = byId.get(depId);
-        if (depTicket) stack.push(...depTicket.blocked_by);
-      }
-    }
-  }
-
-  return tickets;
-}
-
-/**
- * Reject ticket graphs that would stall the run later: duplicate IDs, or `Blocked by`
- * edges pointing at tickets that do not exist (those can never become unblocked).
- */
-export function validateTicketGraph(tickets, config = null) {
-  const errors = [];
-  const componentNames = (config?.components || []).map((c) => c.name);
-  if (componentNames.length > 1) {
-    for (const t of tickets) {
-      if (t.components.length === 0) {
-        errors.push(
-          `ticket '${t.id}' (${t.file}) has no '**Component:**' line; this repo has several components (${componentNames.join(', ')}), so each ticket must name the one(s) it changes, or 'all'`
-        );
-        continue;
-      }
-      const unknown = t.components.filter((c) => c !== 'all' && !componentNames.includes(c));
-      if (unknown.length > 0) {
-        errors.push(`ticket '${t.id}' (${t.file}) names unknown component(s): ${unknown.join(', ')} (known: ${componentNames.join(', ')})`);
-      }
-    }
-  }
-  const fileById = new Map();
-  for (const t of tickets) {
-    if (fileById.has(t.id)) {
-      errors.push(`duplicate ticket id '${t.id}' in ${fileById.get(t.id)} and ${t.file}`);
-    } else {
-      fileById.set(t.id, t.file);
-    }
-  }
-  for (const t of tickets) {
-    const unknown = t.blocked_by.filter((depId) => !fileById.has(depId));
-    if (unknown.length > 0) {
-      errors.push(`ticket '${t.id}' (${t.file}) is blocked by unknown ticket id(s): ${unknown.join(', ')}`);
-    }
-  }
-  if (errors.length > 0) {
-    throw new Error(`Stage Gate Failed (SPEC -> IMPLEMENT): ${errors.join('; ')}.`);
-  }
-}
-
-/**
- * Compute the ticket frontier (unblocked, claimed, blocked, done).
- */
-export function computeFrontier(tickets) {
-  const doneIds = new Set(tickets.filter((t) => t.status === 'done').map((t) => t.id));
-
-  const unblocked = [];
-  const claimed = [];
-  const blocked = [];
-  const done = [];
-
-  for (const t of tickets) {
-    const openBlockers = t.blocked_by.filter((depId) => !doneIds.has(depId));
-    if (t.status === 'done') {
-      done.push(t);
-    } else if (t.status === 'claimed') {
-      claimed.push({ ...t, open_blockers: openBlockers });
-    } else if (openBlockers.length === 0) {
-      unblocked.push(t);
-    } else {
-      blocked.push({ ...t, open_blockers: openBlockers });
-    }
-  }
-
-  return {
-    total: tickets.length,
-    unblocked,
-    claimed,
-    blocked,
-    done,
-    all_done: tickets.length > 0 && done.length === tickets.length,
-  };
 }
 
 /**
@@ -644,7 +459,7 @@ export function computeNextAction(state, frontier, runDir, config = null) {
         return advance('All tickets are done. Run advance to enter review.');
       }
       const sliceAction = (t, action, summary, extra = {}) => {
-        const components = ticketComponents(t, cfg);
+        const { components } = t;
         return {
           action,
           subagent: 'slice-builder',
@@ -808,8 +623,11 @@ ${decisionsLines}
  * Build the full run view (state + live ticket frontier + next action) without touching disk.
  */
 function buildRunView(runDir, state) {
-  const tickets = loadTickets(runDir);
-  const frontier = computeFrontier(tickets);
+  const configPath = path.resolve(runDir, '..', '..', 'config.json');
+  const config = fs.existsSync(configPath)
+    ? normalizeConfig(JSON.parse(fs.readFileSync(configPath, 'utf8')))
+    : null;
+  const frontier = ticketsOf(runDir, config).frontier();
   const cleanState = { ...state };
   delete cleanState._runDir;
 
@@ -821,10 +639,6 @@ function buildRunView(runDir, state) {
     blocked: frontier.blocked.map((t) => t.id),
   };
 
-  const configPath = path.resolve(runDir, '..', '..', 'config.json');
-  const config = fs.existsSync(configPath)
-    ? normalizeConfig(JSON.parse(fs.readFileSync(configPath, 'utf8')))
-    : null;
   const nextAction = computeNextAction(cleanState, frontier, runDir, config);
   return { ...cleanState, frontier, next_action: nextAction };
 }
@@ -1075,36 +889,7 @@ export function listRuns(rootDir) {
 export function claimTicket(rootDir, runId, ticketId) {
   const runDir = resolveRunDir(rootDir, runId);
   const state = JSON.parse(fs.readFileSync(path.join(runDir, 'state.json'), 'utf8'));
-  const tickets = loadTickets(runDir);
-  const frontier = computeFrontier(tickets);
-
-  const normalizedTarget = String(ticketId).replace(/^#/, '');
-  const ticket = tickets.find((t) => t.id === normalizedTarget || t.file === normalizedTarget);
-  if (!ticket) {
-    throw new Error(`Ticket '${ticketId}' not found in run '${state.run_id}'.`);
-  }
-
-  if (ticket.status === 'done') {
-    throw new Error(`Ticket '${ticket.id}' is already done.`);
-  }
-
-  const isUnblocked = frontier.unblocked.some((u) => u.id === ticket.id);
-  const isAlreadyClaimed = frontier.claimed.some((c) => c.id === ticket.id);
-  if (!isUnblocked && !isAlreadyClaimed) {
-    const blockedEntry = frontier.blocked.find((b) => b.id === ticket.id);
-    const blockers = blockedEntry ? blockedEntry.open_blockers.join(', ') : 'unknown';
-    throw new Error(`Ticket '${ticket.id}' is blocked by unfinished ticket(s): ${blockers}.`);
-  }
-
-  let raw = fs.readFileSync(ticket.path, 'utf8');
-  if (/^\*\*Status:\*\*\s*.+$/im.test(raw)) {
-    raw = raw.replace(/^\*\*Status:\*\*\s*.+$/im, '**Status:** claimed');
-  } else if (/^Status:\s*.+$/im.test(raw)) {
-    raw = raw.replace(/^Status:\s*.+$/im, 'Status: claimed');
-  } else {
-    raw += `\n\n**Status:** claimed\n`;
-  }
-  fs.writeFileSync(ticket.path, raw, 'utf8');
+  const ticket = openTickets(runDir).claim(ticketId);
 
   state.history.push({
     at: new Date().toISOString(),
@@ -1184,34 +969,11 @@ export function completeTicket(rootDir, runId, ticketId, options = {}) {
 
   const runDir = resolveRunDir(rootDir, runId);
   const state = readState(runDir);
-  const tickets = loadTickets(runDir);
-
-  const normalizedTarget = String(ticketId).replace(/^#/, '');
-  const ticket = tickets.find((t) => t.id === normalizedTarget || t.file === normalizedTarget);
-  if (!ticket) {
-    throw new Error(`Ticket '${ticketId}' not found in run '${state.run_id}'.`);
-  }
-  if (ticket.status === 'done') {
-    throw new Error(`Ticket '${ticket.id}' is already done.`);
-  }
-  if (ticket.status !== 'claimed') {
-    throw new Error(
-      `Ticket '${ticket.id}' must be claimed (claim-ticket) before it can be completed; current status: ${ticket.status}.`
-    );
-  }
-
-  let raw = fs.readFileSync(ticket.path, 'utf8');
-
-  const remainingUnchecked = [...raw.matchAll(/^\s*-\s*\[\s\]\s+(.+)$/gm)].map((m) => m[1].trim());
-  if (remainingUnchecked.length > 0) {
-    throw new Error(
-      `Cannot complete ticket '${ticket.id}': ${remainingUnchecked.length} acceptance criteria are still unchecked:\n` +
-        remainingUnchecked.map((c) => `  - ${c}`).join('\n')
-    );
-  }
-
   const config = loadConfig(rootDir);
-  const components = ticketComponents(ticket, config);
+  const tickets = ticketsOf(runDir, config);
+  // Ticket-only rules first (claimed, every criterion ticked); markDone re-checks them.
+  const ticket = tickets.assertCompletable(ticketId);
+  const { components } = ticket;
 
   let commitSha = options.commit || null;
   if (isGitRepo(rootDir) && state.base_sha) {
@@ -1228,35 +990,22 @@ export function completeTicket(rootDir, runId, ticketId, options = {}) {
     baseline: state.baseline,
   });
 
-  if (/^\*\*Status:\*\*\s*.+$/im.test(raw)) {
-    raw = raw.replace(/^\*\*Status:\*\*\s*.+$/im, '**Status:** done');
-  } else if (/^Status:\s*.+$/im.test(raw)) {
-    raw = raw.replace(/^Status:\s*.+$/im, 'Status: done');
-  } else {
-    raw += `\n**Status:** done\n`;
-  }
-
-  if (commitSha) {
-    if (/^\*\*Commit:\*\*\s*.+$/im.test(raw)) {
-      raw = raw.replace(/^\*\*Commit:\*\*\s*.+$/im, `**Commit:** ${commitSha}`);
-    } else {
-      raw += `\n**Commit:** ${commitSha}\n`;
-    }
-  }
-
-  if (options.verification) {
-    raw += `\n## Verification\n\n${options.verification}\n`;
-  }
-
   const verifiedLines = [
     ...verified.map(
       (v) => `- \`${v.component}\` \`${v.name}\` (\`${v.command}\`${v.mode === 'scoped' ? ', scoped' : ''}): PASS (${v.duration_ms} ms)`
     ),
     ...skipped.map((s) => `- \`${s.component}\` \`${s.step}_cmd\`: SKIPPED (${s.reason})`),
   ].join('\n');
-  raw += `\n## Gate verification\n\nRun by \`factory-state complete-ticket\` at ${new Date().toISOString()}:\n\n${verifiedLines}\n`;
-
-  fs.writeFileSync(ticket.path, raw, 'utf8');
+  tickets.markDone(ticket.id, {
+    commit: commitSha,
+    sections: [
+      ...(options.verification ? [{ heading: 'Verification', body: options.verification }] : []),
+      {
+        heading: 'Gate verification',
+        body: `Run by \`factory-state complete-ticket\` at ${new Date().toISOString()}:\n\n${verifiedLines}`,
+      },
+    ],
+  });
 
   state.history.push({
     at: new Date().toISOString(),
@@ -1299,9 +1048,7 @@ function parseReviewReport(filePath) {
   }
   const raw = fs.readFileSync(filePath, 'utf8');
   const verdictMatch =
-    raw.match(/^\*\*Verdict:\*\*\s*(PASS|FAIL)/im) ||
-    raw.match(/^Verdict:\s*(PASS|FAIL)/im) ||
-    raw.match(/^##\s*Verdict\s*\n+\s*(PASS|FAIL)/im);
+    (readField(raw, 'Verdict') || '').match(/^(PASS|FAIL)\b/i) || raw.match(/^##\s*Verdict\s*\n+\s*(PASS|FAIL)/im);
 
   const verdict = verdictMatch ? verdictMatch[1].toUpperCase() : null;
   const findings = [...raw.matchAll(/^\s*-\s+(.+)$/gm)].map((m) => m[1].trim());
@@ -1309,42 +1056,27 @@ function parseReviewReport(filePath) {
 }
 
 /**
- * Validate current stage gate and advance the Factory Run to the next stage.
- */
-/** Text of a `**Label:** value` line in a markdown artifact, or null. */
-function fieldValue(markdown, label) {
-  const match =
-    markdown.match(new RegExp(`^\\*\\*${label}:\\*\\*\\s*(.+)$`, 'im')) ||
-    markdown.match(new RegExp(`^${label}:\\s*(.+)$`, 'im'));
-  return match ? match[1].trim() : null;
-}
-
-/**
  * Quick lane: skip SPEC by deriving a minimal 02-spec.md and a single ticket from the brief.
  * The brief's acceptance criteria become the ticket's criteria (unticked).
  */
 function writeQuickLaneSpec(runDir, state, brief, config) {
-  const criteria = [...brief.matchAll(/^\s*-\s*\[[ xX]\]\s+(.+)$/gm)].map((m) => m[1].trim());
+  const criteria = readCheckboxes(brief).all;
   if (criteria.length === 0) {
     throw new Error(
       `Stage Gate Failed (TRIAGE -> IMPLEMENT, quick lane): '01-brief.md' needs at least one '- [ ] <criterion>' acceptance criterion.`
     );
   }
-  const components = config.components || [];
-  const component = fieldValue(brief, 'Components?') || (components.length > 1 ? 'all' : null);
-  if (component && component !== 'all') {
-    const unknown = component
-      .split(/[,;]+/)
-      .map((c) => c.trim().replace(/`/g, ''))
-      .filter((c) => c && !components.some((k) => k.name === c));
-    if (unknown.length > 0) {
-      throw new Error(
-        `Stage Gate Failed (TRIAGE -> IMPLEMENT, quick lane): brief names unknown component(s) ${unknown.join(', ')} (known: ${components.map((c) => c.name).join(', ')}).`
-      );
-    }
+  const known = (config.components || []).map((c) => c.name);
+  const named = readList(brief, ['Component', 'Components']);
+  const components = named.length > 0 ? named : known.length > 1 ? ['all'] : null;
+  const unknown = (components || []).filter((c) => c !== 'all' && !known.includes(c));
+  if (unknown.length > 0) {
+    throw new Error(
+      `Stage Gate Failed (TRIAGE -> IMPLEMENT, quick lane): brief names unknown component(s) ${unknown.join(', ')} (known: ${known.join(', ')}).`
+    );
   }
-  const seam = fieldValue(brief, 'Seam') || 'The public interface named under Key interfaces in 01-brief.md';
-  const summary = fieldValue(brief, 'Summary') || state.title;
+  const seam = readField(brief, 'Seam') || 'The public interface named under Key interfaces in 01-brief.md';
+  const summary = readField(brief, 'Summary') || state.title;
 
   const spec = `# Spec (quick lane)
 
@@ -1362,19 +1094,15 @@ See 01-brief.md.
 `;
   fs.writeFileSync(path.join(runDir, '02-spec.md'), spec, 'utf8');
 
-  const ticketFile = `01-${slugify(summary).slice(0, 40)}.md`;
-  const ticket = `# 01: ${summary}
-
-**What to build:** ${summary}
-**Seam:** ${seam}
-${component ? `**Component:** ${component}\n` : ''}**Blocked by:** None
-**Status:** ready-for-agent
-
-## Acceptance criteria
-${criteria.map((c) => `- [ ] ${c}`).join('\n')}
-`;
-  fs.writeFileSync(path.join(runDir, 'tickets', ticketFile), ticket, 'utf8');
-  return ticketFile;
+  const ticket = ticketsOf(runDir, config).add({
+    slug: slugify(summary).slice(0, 40),
+    title: summary,
+    whatToBuild: summary,
+    seam,
+    components,
+    criteria,
+  });
+  return ticket.file;
 }
 
 export function advanceStage(rootDir, runId = 'latest') {
@@ -1388,8 +1116,10 @@ export function advanceStage(rootDir, runId = 'latest') {
     }
     const brief = fs.readFileSync(briefPath, 'utf8');
 
+    const briefStatus = readField(brief, 'Status') || '';
+
     // Check if triage investigator marked the brief as needing human clarification
-    if (/^\*\*Status:\*\*\s*needs-info/im.test(brief) || /^Status:\s*needs-info/im.test(brief)) {
+    if (/^needs-info/i.test(briefStatus)) {
       state.status = 'WAITING_FOR_HUMAN';
       state.waiting_reason =
         'Triage identified open questions (Status: needs-info in 01-brief.md). Grill the user and update 01-brief.md to Status: ready-for-agent.';
@@ -1401,7 +1131,7 @@ export function advanceStage(rootDir, runId = 'latest') {
       return saveRunState(runDir, state);
     }
 
-    if (/^\*\*Status:\*\*\s*wontfix/im.test(brief) || /^Status:\s*wontfix/im.test(brief)) {
+    if (/^wontfix/i.test(briefStatus)) {
       state.stage = 'DONE';
       state.status = 'COMPLETED';
       state.history.push({
@@ -1459,13 +1189,16 @@ export function advanceStage(rootDir, runId = 'latest') {
       );
     }
 
-    const tickets = loadTickets(runDir);
-    if (tickets.length === 0) {
+    const tickets = ticketsOf(runDir, loadConfig(rootDir));
+    if (tickets.list().length === 0) {
       throw new Error(
         `Stage Gate Failed (SPEC -> IMPLEMENT): At least one vertical slice ticket must exist in 'tickets/*.md'.`
       );
     }
-    validateTicketGraph(tickets, loadConfig(rootDir));
+    const problems = tickets.problems();
+    if (problems.length > 0) {
+      throw new Error(`Stage Gate Failed (SPEC -> IMPLEMENT): ${problems.join('; ')}.`);
+    }
 
     // In interactive mode, pause once for human approval of Spec & Seams before starting TDD loop
     if (state.mode === 'interactive' && !state.spec_approved) {
@@ -1493,8 +1226,7 @@ export function advanceStage(rootDir, runId = 'latest') {
   }
 
   if (state.stage === 'IMPLEMENT') {
-    const tickets = loadTickets(runDir);
-    const frontier = computeFrontier(tickets);
+    const frontier = openTickets(runDir).frontier();
     if (!frontier.all_done) {
       throw new Error(
         `Stage Gate Failed (IMPLEMENT -> REVIEW): ${frontier.total - frontier.done.length} of ${frontier.total} ticket(s) are not yet 'done'.`
@@ -1562,36 +1294,25 @@ export function advanceStage(rootDir, runId = 'latest') {
     }
 
     // Create a remediation ticket in tickets/ so a fresh slice-builder fixes the findings
-    const existingTickets = loadTickets(runDir);
-    const nextNum = String(existingTickets.length + 1).padStart(2, '0');
-    const fixSlug = `${nextNum}-review-round-${round}-fixes.md`;
-    const fixPath = path.join(runDir, 'tickets', fixSlug);
-
     const failed = reports.filter((r) => r.verdict === 'FAIL');
     const label = (axis) => axis.charAt(0).toUpperCase() + axis.slice(1);
     const combinedFindings = failed.flatMap((r) =>
       r.findings.filter((f) => !/^(none|n\/a)\b/i.test(f)).map((f) => `[${label(r.axis)}] ${f}`)
     );
-    const criteriaList =
-      combinedFindings.length > 0
-        ? combinedFindings.map((f) => `- [ ] ${f}`).join('\n')
-        : `- [ ] Resolve all findings in ${failed.map((r) => r.file).join(' and ')}`;
     const links = reports.map((r) => `[round-${round}-${r.axis}.md](../${r.file})`).join(', ');
     const fixConfig = loadConfig(rootDir);
-    const componentLine = (fixConfig.components || []).length > 1 ? '**Component:** all\n' : '';
-
-    const fixTicketMd = `# ${nextNum}: Remediation for Review Round ${round}
-
-**What to build:** Resolve all findings flagged in Review Round ${round} (${links}).
-**Seam:** Existing seams from 02-spec.md
-${componentLine}**Blocked by:** None
-**Test change:** not-required — review fixes may be refactors; add a test for any behavioural fix
-**Status:** ready-for-agent
-
-## Acceptance criteria
-${criteriaList}
-`;
-    fs.writeFileSync(fixPath, fixTicketMd, 'utf8');
+    const remediation = ticketsOf(runDir, fixConfig).add({
+      slug: `review-round-${round}-fixes`,
+      title: `Remediation for Review Round ${round}`,
+      whatToBuild: `Resolve all findings flagged in Review Round ${round} (${links}).`,
+      seam: 'Existing seams from 02-spec.md',
+      components: (fixConfig.components || []).length > 1 ? ['all'] : null,
+      testChange: 'not-required — review fixes may be refactors; add a test for any behavioural fix',
+      criteria:
+        combinedFindings.length > 0
+          ? combinedFindings
+          : [`Resolve all findings in ${failed.map((r) => r.file).join(' and ')}`],
+    });
 
     state.stage = 'IMPLEMENT';
     state.status = 'ACTIVE';
@@ -1600,7 +1321,7 @@ ${criteriaList}
       event: 'REVIEW_FAILED_REMEDIATION_CREATED',
       round,
       failed_axes: failed.map((r) => r.axis),
-      remediation_ticket: nextNum,
+      remediation_ticket: remediation.id,
       from: 'REVIEW',
       to: 'IMPLEMENT',
     });

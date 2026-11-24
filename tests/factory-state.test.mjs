@@ -15,16 +15,11 @@ import {
   approveRun,
   recordDecision,
 } from '../.agents/skills/factory/scripts/factory-state.mjs';
+import { tickCriteria } from './support.mjs';
 
 // Verification commands that always pass, so lifecycle tests don't depend on real toolchains.
 const PASS_CMD = 'node -e "process.exit(0)"';
 const VERIFY_PASS = { testCmd: PASS_CMD, typecheckCmd: PASS_CMD, lintCmd: PASS_CMD };
-
-/** Simulate slice-builder ticking every satisfied acceptance criterion in its ticket. */
-function tickTicket(runDir, file) {
-  const ticketPath = path.join(runDir, 'tickets', file);
-  fs.writeFileSync(ticketPath, fs.readFileSync(ticketPath, 'utf8').replace(/- \[ \]/g, '- [x]'));
-}
 
 function makeTempRepo() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'factory-test-'));
@@ -214,7 +209,7 @@ test('Slice 5: IMPLEMENT frontier resolution, ticket claiming, completion verifi
   assert.equal(afterClaim.frontier.claimed[0].id, '01');
 
   // Complete ticket 01 (checking all criteria + recording commit & TDD verification)
-  tickTicket(runDir, '01-core-discount.md');
+  tickCriteria(runDir, '01-core-discount.md');
   completeTicket(repo, run.run_id, '01', {
     commit: 'abc1234',
     verification: 'RED: calculateDiscount failed (not defined) -> GREEN: 1 test passed',
@@ -228,7 +223,7 @@ test('Slice 5: IMPLEMENT frontier resolution, ticket claiming, completion verifi
 
   // Claim and complete ticket 02
   claimTicket(repo, run.run_id, '02');
-  tickTicket(runDir, '02-tiered-cap.md');
+  tickCriteria(runDir, '02-tiered-cap.md');
   completeTicket(repo, run.run_id, '02', {
     commit: 'def5678',
     verification: 'RED: cap test failed -> GREEN: 2 tests passed',
@@ -258,7 +253,7 @@ test('Slice 5: IMPLEMENT frontier resolution, ticket claiming, completion verifi
 
   // Claim and complete the fix ticket 03
   claimTicket(repo, run.run_id, '03');
-  tickTicket(runDir, '03-review-round-1-fixes.md');
+  tickCriteria(runDir, '03-review-round-1-fixes.md');
   completeTicket(repo, run.run_id, '03', {
     commit: '999aaaa',
     verification: 'RED: negative subtotal test failed -> GREEN: clamped to 0',
@@ -338,7 +333,7 @@ test('Slice 7: Guardrails — circular dependency detection, unchecked criteria 
   // Attempting to complete without checking criteria throws
   assert.throws(() => completeTicket(repo, run.run_id, '01', {}), /unchecked/i);
 
-  tickTicket(runDir, '01-a.md');
+  tickCriteria(runDir, '01-a.md');
   completeTicket(repo, run.run_id, '01', { commit: '1112223' });
   advanceStage(repo, run.run_id); // -> REVIEW (round 1, max_review_rounds = 1)
 

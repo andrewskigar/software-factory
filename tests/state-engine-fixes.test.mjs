@@ -21,6 +21,7 @@ import {
   advanceStage,
   resolveRunDir,
 } from '../.agents/skills/factory/scripts/factory-state.mjs';
+import { driveToImplement, ticket, tickCriteria } from './support.mjs';
 
 const PASS_CMD = 'node -e "process.exit(0)"';
 const FAIL_CMD = 'node -e "console.error(\'1 failing: discount cap\'); process.exit(1)"';
@@ -51,30 +52,6 @@ function sleep(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
-/** Drive a fresh AFK run to IMPLEMENT with the given tickets. */
-function runAtImplement(repo, tickets, slug = 'gate') {
-  const run = initRun(repo, { slug, prompt: 'p', mode: 'afk' });
-  const runDir = resolveRunDir(repo, run.run_id);
-  fs.writeFileSync(
-    path.join(runDir, '01-brief.md'),
-    '**Status:** ready-for-agent\n**Desired behavior:** X\n**Acceptance criteria:**\n- [ ] Y\n'
-  );
-  advanceStage(repo, run.run_id);
-  fs.writeFileSync(path.join(runDir, '02-spec.md'), '## Testing Decisions\nSeam: f()\n');
-  for (const [file, body] of Object.entries(tickets)) {
-    fs.writeFileSync(path.join(runDir, 'tickets', file), body);
-  }
-  advanceStage(repo, run.run_id);
-  return { runId: run.run_id, runDir };
-}
-
-const ticket = (id, blockedBy = 'None', box = ' ') =>
-  `# ${id}: T${id}\n**Seam:** f()\n**Blocked by:** ${blockedBy}\n**Status:** ready-for-agent\n\n## Acceptance criteria\n- [${box}] behaves\n`;
-
-function tickBoxes(runDir, file) {
-  const p = path.join(runDir, 'tickets', file);
-  fs.writeFileSync(p, fs.readFileSync(p, 'utf8').replace(/- \[ \]/g, '- [x]'));
-}
 
 // ---------------------------------------------------------------------------
 // 1. complete-ticket gate
@@ -83,8 +60,8 @@ function tickBoxes(runDir, file) {
 test('Fix 1a: complete-ticket refuses a ticket that was never claimed', (t) => {
   const repo = makeRepo(t);
   setupFactory(repo, { testCmd: PASS_CMD });
-  const { runId, runDir } = runAtImplement(repo, { '01-a.md': ticket('01') });
-  tickBoxes(runDir, '01-a.md');
+  const { runId, runDir } = driveToImplement(repo, { '01-a.md': ticket('01') });
+  tickCriteria(runDir, '01-a.md');
 
   assert.throws(() => completeTicket(repo, runId, '01', { commit: 'abc' }), /must be claimed/i);
 });
@@ -92,11 +69,11 @@ test('Fix 1a: complete-ticket refuses a ticket that was never claimed', (t) => {
 test('Fix 1b: complete-ticket refuses a blocked ticket even if someone ticked its boxes', (t) => {
   const repo = makeRepo(t);
   setupFactory(repo, { testCmd: PASS_CMD });
-  const { runId, runDir } = runAtImplement(repo, {
+  const { runId, runDir } = driveToImplement(repo, {
     '01-a.md': ticket('01'),
-    '02-b.md': ticket('02', '01', 'x'),
+    '02-b.md': ticket('02', { blockedBy: '01', box: 'x' }),
   });
-  tickBoxes(runDir, '02-b.md');
+  tickCriteria(runDir, '02-b.md');
   assert.throws(() => completeTicket(repo, runId, '02', {}), /must be claimed/i);
   assert.throws(() => claimTicket(repo, runId, '02'), /blocked/i);
 });
@@ -104,7 +81,7 @@ test('Fix 1b: complete-ticket refuses a blocked ticket even if someone ticked it
 test('Fix 1c: the --check-all bypass is gone; unticked criteria still block completion', (t) => {
   const repo = makeRepo(t);
   setupFactory(repo, { testCmd: PASS_CMD });
-  const { runId } = runAtImplement(repo, { '01-a.md': ticket('01') });
+  const { runId } = driveToImplement(repo, { '01-a.md': ticket('01') });
   claimTicket(repo, runId, '01');
 
   assert.throws(() => completeTicket(repo, runId, '01', { checkAll: true }), /check-all.*removed/i);
@@ -114,9 +91,9 @@ test('Fix 1c: the --check-all bypass is gone; unticked criteria still block comp
 test('Fix 1d: complete-ticket runs test_cmd and refuses on a failing suite', (t) => {
   const repo = makeRepo(t);
   setupFactory(repo, { testCmd: FAIL_CMD });
-  const { runId, runDir } = runAtImplement(repo, { '01-a.md': ticket('01') });
+  const { runId, runDir } = driveToImplement(repo, { '01-a.md': ticket('01') });
   claimTicket(repo, runId, '01');
-  tickBoxes(runDir, '01-a.md');
+  tickCriteria(runDir, '01-a.md');
 
   assert.throws(() => completeTicket(repo, runId, '01', {}), /test_cmd failed[\s\S]*discount cap/i);
   const st = getRunStatus(repo, runId);
@@ -127,9 +104,9 @@ test('Fix 1d: complete-ticket runs test_cmd and refuses on a failing suite', (t)
 test('Fix 1e: complete-ticket runs typecheck_cmd and lint_cmd too', (t) => {
   const repo = makeRepo(t);
   setupFactory(repo, { testCmd: PASS_CMD, typecheckCmd: PASS_CMD, lintCmd: FAIL_CMD });
-  const { runId, runDir } = runAtImplement(repo, { '01-a.md': ticket('01') });
+  const { runId, runDir } = driveToImplement(repo, { '01-a.md': ticket('01') });
   claimTicket(repo, runId, '01');
-  tickBoxes(runDir, '01-a.md');
+  tickCriteria(runDir, '01-a.md');
 
   assert.throws(() => completeTicket(repo, runId, '01', {}), /lint_cmd failed/i);
 });
@@ -137,9 +114,9 @@ test('Fix 1e: complete-ticket runs typecheck_cmd and lint_cmd too', (t) => {
 test('Fix 1f: complete-ticket refuses when no test_cmd is configured', (t) => {
   const repo = makeRepo(t);
   setupFactory(repo, {});
-  const { runId, runDir } = runAtImplement(repo, { '01-a.md': ticket('01') });
+  const { runId, runDir } = driveToImplement(repo, { '01-a.md': ticket('01') });
   claimTicket(repo, runId, '01');
-  tickBoxes(runDir, '01-a.md');
+  tickCriteria(runDir, '01-a.md');
 
   assert.throws(() => completeTicket(repo, runId, '01', {}), /no test command configured/i);
 });
@@ -147,9 +124,9 @@ test('Fix 1f: complete-ticket refuses when no test_cmd is configured', (t) => {
 test('Fix 1g: a passing completion records the verified commands in the ticket and history', (t) => {
   const repo = makeRepo(t);
   setupFactory(repo, { testCmd: PASS_CMD, lintCmd: PASS_CMD });
-  const { runId, runDir } = runAtImplement(repo, { '01-a.md': ticket('01') });
+  const { runId, runDir } = driveToImplement(repo, { '01-a.md': ticket('01') });
   claimTicket(repo, runId, '01');
-  tickBoxes(runDir, '01-a.md');
+  tickCriteria(runDir, '01-a.md');
 
   const st = completeTicket(repo, runId, '01', { commit: 'abc1234', verification: 'RED -> GREEN' });
   assert.equal(st.frontier.done.length, 1);
@@ -188,12 +165,12 @@ test('Fix 2: status/list/frontier are read-only and never change which run is la
 test('Fix 2b: status still refreshes PROGRESS.md after an agent edits tickets', (t) => {
   const repo = makeRepo(t);
   setupFactory(repo, { testCmd: PASS_CMD });
-  const { runId, runDir } = runAtImplement(repo, { '01-a.md': ticket('01') });
-  fs.writeFileSync(path.join(runDir, 'tickets', '02-new.md'), ticket('02', '01'));
+  const { runId, runDir } = driveToImplement(repo, { '01-a.md': ticket('01') });
+  fs.writeFileSync(path.join(runDir, 'tickets', '02-new.md'), ticket('02', { blockedBy: '01' }));
 
   getRunStatus(repo, runId);
   const progress = fs.readFileSync(path.join(runDir, 'PROGRESS.md'), 'utf8');
-  assert.match(progress, /02: T02/);
+  assert.match(progress, /02: Slice 02/);
 });
 
 // ---------------------------------------------------------------------------
@@ -286,11 +263,11 @@ test('Fix 5a: SPEC gate rejects tickets blocked by unknown ticket IDs', (t) => {
   advanceStage(repo, run.run_id);
   fs.writeFileSync(path.join(runDir, '02-spec.md'), '## Testing Decisions\nSeam: f()\n');
   fs.writeFileSync(path.join(runDir, 'tickets', '01-a.md'), ticket('01'));
-  fs.writeFileSync(path.join(runDir, 'tickets', '02-b.md'), ticket('02', '01, 99'));
+  fs.writeFileSync(path.join(runDir, 'tickets', '02-b.md'), ticket('02', { blockedBy: '01, 99' }));
 
   assert.throws(() => advanceStage(repo, run.run_id), /02.*unknown ticket.*99/i);
 
-  fs.writeFileSync(path.join(runDir, 'tickets', '02-b.md'), ticket('02', '01'));
+  fs.writeFileSync(path.join(runDir, 'tickets', '02-b.md'), ticket('02', { blockedBy: '01' }));
   assert.equal(advanceStage(repo, run.run_id).stage, 'IMPLEMENT');
 });
 
