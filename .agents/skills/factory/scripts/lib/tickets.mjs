@@ -6,6 +6,15 @@ import path from 'node:path';
 
 import { readCheckboxes, readField, readList, writeField } from './fields.mjs';
 
+/** Slugify a string for run and ticket file names. */
+export function slugify(text) {
+  return String(text || 'run')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48) || 'run';
+}
+
 const DONE = ['done', 'resolved', 'completed', 'closed'];
 const CLAIMED = ['claimed', 'in-progress', 'in_progress', 'active'];
 

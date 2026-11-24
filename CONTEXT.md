@@ -4,7 +4,8 @@ Canonical vocabulary used across the factory orchestrator, state engine, and sub
 
 - **Factory Run (`Run`)**: One tracked execution of the factory solving one problem, bug or feature, stored in `.factory/runs/<run-id>/`.
 - **Orchestrator**: The top-level `/factory` agent. It reads disk state, dispatches stage sub-agents, enforces stage gates and handles human checkpoints, without writing production code itself.
-- **Stage**: A phase of a run: `TRIAGE`, `SPEC`, `IMPLEMENT`, `REVIEW`, `PR`, `DONE`.
+- **Stage**: A phase of a run: `TRIAGE`, `SPEC`, `IMPLEMENT`, `REVIEW`, `PR`, `DONE`. Each Stage has the artifact it produces (if any), its Next Action, its Stage Gate, and whether it waits for human approval (only `SPEC`, in interactive mode). _Avoid_: phase, step.
+- **Next Action (`next_action`)**: The one instruction the state engine gives the Orchestrator for a run, derived from its current Stage and status: spawn a sub-agent, claim a ticket, advance, or wait for a human.
 - **Lane**: `standard` (all stages) or `quick` (SPEC skipped; the brief's acceptance criteria become a single ticket). Chosen at `init` with `--quick`.
 - **Stage Gate**: The check in code (`factory-state advance`) that a stage's required artifacts and criteria exist before the run may move on.
 - **HITL Checkpoint (`WAITING_FOR_HUMAN`)**: A deliberate pause in `interactive` mode for triage questions or spec approval.

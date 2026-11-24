@@ -11,11 +11,12 @@ import {
   packsFor,
 } from './lib/detect.mjs';
 import { captureBaseline, isTestFile, runVerification, selectComponents } from './lib/verify.mjs';
-import { readCheckboxes, readField, readList } from './lib/fields.mjs';
-import { openTickets } from './lib/tickets.mjs';
+import { openTickets, slugify } from './lib/tickets.mjs';
+import * as pipeline from './lib/stages.mjs';
 
 export { detectComponents, SKILL_DIR } from './lib/detect.mjs';
 export { normalizeCommandForPlatform, runVerification, captureBaseline } from './lib/verify.mjs';
+export { slugify } from './lib/tickets.mjs';
 
 /**
  * Run git with an argument array (no shell, so quoting is identical on Windows and POSIX).
@@ -90,16 +91,6 @@ export function detectBaseBranch(rootDir, configuredBranch = null) {
   return git(rootDir, ['branch', '--show-current']) || configuredBranch || 'main';
 }
 
-/**
- * Slugify a string for run/ticket filenames.
- */
-export function slugify(text) {
-  return String(text || 'run')
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 48) || 'run';
-}
 
 const CONFIG_DEFAULTS = {
   version: 2,
@@ -383,160 +374,17 @@ export function resolveRunDir(rootDir, runId) {
 }
 
 /**
- * Compute the next deterministic orchestrator instruction for the run.
+ * The run-specific strings the Stage pipeline puts into `next_action`: the CLI command, the Pi
+ * runner, prompt-file paths and pack paths.
  */
-export function computeNextAction(state, frontier, runDir, config = null) {
-  const cfg = config || { components: [] };
-  const rootDir = path.resolve(runDir, '..', '..', '..');
-  const CLI = cliCommand(rootDir);
-  // Pi has no native sub-agents; this runner starts each one as an isolated `pi -p` process.
-  const PI_RUNNER = `${cliCommand(rootDir, 'pi-subagent.mjs')} run`;
-  const packsFor = (names) => (cfg.components?.length ? packPathsFor(cfg, names, rootDir) : []);
-  const advance = (summary) => ({
-    action: 'ADVANCE_STAGE',
-    command: `${CLI} advance ${state.run_id}`,
-    summary,
-  });
-  const spawn = (subagent, summary, extra = {}) => ({
-    action: 'SPAWN_SUBAGENT',
-    subagent,
-    prompt_file: promptFile(subagent),
-    pi_runner: PI_RUNNER,
-    summary,
-    ...extra,
-  });
-
-  if (state.status === 'COMPLETED' || state.stage === 'DONE') {
-    return { action: 'NONE', summary: 'Factory run is COMPLETED.' };
-  }
-
-  if (state.status === 'BLOCKED_NEEDS_HUMAN') {
-    return {
-      action: 'ASK_HUMAN',
-      summary: state.blocked_reason || 'Run is blocked and requires human intervention.',
-    };
-  }
-
-  if (state.status === 'WAITING_FOR_HUMAN') {
-    return {
-      action: 'WAIT_HUMAN_APPROVAL',
-      summary:
-        state.waiting_reason ||
-        `Waiting for human input/approval at stage ${state.stage}. Run '${CLI} approve ${state.run_id}' once confirmed.`,
-    };
-  }
-
-  const multi = (cfg.components || []).length > 1;
-
-  switch (state.stage) {
-    case 'TRIAGE': {
-      if (!fs.existsSync(path.join(runDir, '01-brief.md'))) {
-        const quickNote =
-          state.lane === 'quick'
-            ? ` Quick lane: SPEC is skipped, so the brief must also carry a '**Seam:**' line${multi ? " and a '**Component:**' line" : ''}; the gate turns its acceptance criteria into the single ticket.`
-            : '';
-        return spawn(
-          'triage-investigator',
-          `Spawn triage-investigator to reproduce/verify the problem and write 01-brief.md.${quickNote}`
-        );
-      }
-      return advance('01-brief.md exists. Run advance to validate the Triage gate.');
-    }
-
-    case 'SPEC': {
-      if (!fs.existsSync(path.join(runDir, '02-spec.md')) || frontier.total === 0) {
-        return spawn(
-          'spec-architect',
-          `Spawn spec-architect to define test seams in 02-spec.md and break work into vertical tickets in tickets/*.md.${multi ? ' Every ticket must name its **Component:**.' : ''}`,
-          { packs: packsFor(null), components: (cfg.components || []).map((c) => c.name) }
-        );
-      }
-      return advance('02-spec.md and tickets exist. Run advance to validate the Spec gate.');
-    }
-
-    case 'IMPLEMENT': {
-      if (frontier.all_done) {
-        return advance('All tickets are done. Run advance to enter review.');
-      }
-      const sliceAction = (t, action, summary, extra = {}) => {
-        const { components } = t;
-        return {
-          action,
-          subagent: 'slice-builder',
-          prompt_file: promptFile('slice-builder'),
-          pi_runner: PI_RUNNER,
-          ticket: t.id,
-          ticket_file: `tickets/${t.file}`,
-          components,
-          packs: packsFor(components),
-          complete_command: `${CLI} complete-ticket ${state.run_id} ${t.id} --commit <sha> --verification "<RED->GREEN summary>"`,
-          summary,
-          ...extra,
-        };
-      };
-      if (frontier.claimed.length > 0) {
-        const t = frontier.claimed[0];
-        return sliceAction(
-          t,
-          'RESUME_OR_COMPLETE_TICKET',
-          `Ticket ${t.id} (${t.title}) is currently claimed. Complete it with slice-builder.`
-        );
-      }
-      if (frontier.unblocked.length > 0) {
-        const t = frontier.unblocked[0];
-        return sliceAction(
-          t,
-          'CLAIM_AND_SPAWN_SLICE_BUILDER',
-          `Claim unblocked frontier ticket ${t.id} (${t.title}) and spawn a fresh slice-builder sub-agent.`,
-          {
-            claim_command: `${CLI} claim-ticket ${state.run_id} ${t.id}`,
-            parallel_candidates: frontier.unblocked.map((u) => u.id),
-          }
-        );
-      }
-      return {
-        action: 'ASK_HUMAN',
-        summary: 'No unblocked tickets available, but not all tickets are done. Check ticket dependencies.',
-      };
-    }
-
-    case 'REVIEW': {
-      const round = state.review_round || 1;
-      const axes = reviewAxes(state);
-      const missing = axes.filter((axis) => !fs.existsSync(path.join(runDir, 'reviews', `round-${round}-${axis}.md`)));
-      if (missing.length > 0) {
-        const subagents = missing.map((axis) => `${axis}-reviewer`);
-        return {
-          action: 'SPAWN_PARALLEL_REVIEWERS',
-          subagents,
-          prompt_files: Object.fromEntries(subagents.map((s) => [s, promptFile(s)])),
-          pi_runner: PI_RUNNER,
-          round,
-          packs: packsFor(null),
-          verify_command: `${CLI} verify ${state.run_id}`,
-          summary: `Spawn ${subagents.join(', ')} in parallel for Review Round ${round}.`,
-        };
-      }
-      return advance(`Review Round ${round} reports exist. Run advance to evaluate verdicts.`);
-    }
-
-    case 'PR': {
-      if (!fs.existsSync(path.join(runDir, '05-pr.md'))) {
-        return spawn('pr-publisher', 'Spawn pr-publisher to verify, push branch, open PR, and write 05-pr.md.', {
-          verify_command: `${CLI} verify ${state.run_id}`,
-        });
-      }
-      return advance('05-pr.md exists. Run advance to mark the Factory Run DONE.');
-    }
-
-    default:
-      return { action: 'UNKNOWN', summary: `Unknown stage: ${state.stage}` };
-  }
-}
-
-/** Review axes for a run: standards + spec, plus security when enabled at init. */
-function reviewAxes(state) {
-  return state.security_review ? ['standards', 'spec', 'security'] : ['standards', 'spec'];
+function dispatchFor(rootDir, config) {
+  return {
+    cli: cliCommand(rootDir),
+    // Pi has no native sub-agents; this runner starts each one as an isolated `pi -p` process.
+    piRunner: `${cliCommand(rootDir, 'pi-subagent.mjs')} run`,
+    promptFile,
+    packsFor: (names) => (config?.components?.length ? packPathsFor(config, names, rootDir) : []),
+  };
 }
 
 /**
@@ -550,8 +398,14 @@ function baselineLine(state) {
 }
 
 export function renderProgressMarkdown(state, frontier, nextAction) {
-  const stageOrder = ['TRIAGE', 'SPEC', 'IMPLEMENT', 'REVIEW', 'PR', 'DONE'];
+  const stageOrder = pipeline.PIPELINE.map((s) => s.name);
   const currentIdx = stageOrder.indexOf(state.stage);
+  const artifactLines = pipeline.PIPELINE.filter((s) => s.artifact)
+    .map(({ artifact: { file, label } }) => {
+      const exists = fs.existsSync(path.join(state._runDir || '', file));
+      return `- ${label}: ${exists ? `[${file}](./${file})` : '_Pending_'}`;
+    })
+    .join('\n');
 
   const stageBar = stageOrder
     .map((s, idx) => {
@@ -592,7 +446,7 @@ export function renderProgressMarkdown(state, frontier, nextAction) {
 - **Issue / Ref**: ${state.issue || 'Local prompt'}
 - **Branch**: \`${state.branch || 'n/a'}\` (base: \`${state.base_branch || 'unknown'}\` @ \`${state.base_sha || 'unknown'}\`)
 - **Lane**: \`${state.lane || 'standard'}\`${state.lane === 'quick' ? ' (SPEC skipped)' : ''}
-- **Review Round**: ${state.review_round} / ${state.max_review_rounds} (axes: ${reviewAxes(state).join(', ')})
+- **Review Round**: ${state.review_round} / ${state.max_review_rounds} (axes: ${pipeline.reviewAxes(state).join(', ')})
 ${baselineLine(state)}
 ## Pipeline Progress
 
@@ -605,9 +459,7 @@ ${stageBar}
 ## Artifacts
 
 - Problem Input: [00-problem.md](./00-problem.md)
-- Stage 1 Agent Brief: ${fs.existsSync(path.join(state._runDir || '', '01-brief.md')) ? '[01-brief.md](./01-brief.md)' : '_Pending_'}
-- Stage 2 Spec & Seams: ${fs.existsSync(path.join(state._runDir || '', '02-spec.md')) ? '[02-spec.md](./02-spec.md)' : '_Pending_'}
-- Stage 5 Pull Request: ${fs.existsSync(path.join(state._runDir || '', '05-pr.md')) ? '[05-pr.md](./05-pr.md)' : '_Pending_'}
+${artifactLines}
 
 ## Tracer-Bullet Tickets (${frontier.done.length}/${frontier.total} Done)
 
@@ -639,7 +491,8 @@ function buildRunView(runDir, state) {
     blocked: frontier.blocked.map((t) => t.id),
   };
 
-  const nextAction = computeNextAction(cleanState, frontier, runDir, config);
+  const rootDir = path.resolve(runDir, '..', '..', '..');
+  const nextAction = pipeline.nextAction({ runDir, state: cleanState, config }, dispatchFor(rootDir, config));
   return { ...cleanState, frontier, next_action: nextAction };
 }
 
@@ -1040,326 +893,21 @@ export function verifyRun(rootDir, runId = 'latest', options = {}) {
 }
 
 /**
- * Parse a review file for Verdict: PASS | FAIL and any bulleted findings.
+ * Validate the current Stage Gate and advance the Factory Run to the next stage.
  */
-function parseReviewReport(filePath) {
-  if (!fs.existsSync(filePath)) {
-    return { exists: false, verdict: null, findings: [] };
-  }
-  const raw = fs.readFileSync(filePath, 'utf8');
-  const verdictMatch =
-    (readField(raw, 'Verdict') || '').match(/^(PASS|FAIL)\b/i) || raw.match(/^##\s*Verdict\s*\n+\s*(PASS|FAIL)/im);
-
-  const verdict = verdictMatch ? verdictMatch[1].toUpperCase() : null;
-  const findings = [...raw.matchAll(/^\s*-\s+(.+)$/gm)].map((m) => m[1].trim());
-  return { exists: true, verdict, findings, raw };
-}
-
-/**
- * Quick lane: skip SPEC by deriving a minimal 02-spec.md and a single ticket from the brief.
- * The brief's acceptance criteria become the ticket's criteria (unticked).
- */
-function writeQuickLaneSpec(runDir, state, brief, config) {
-  const criteria = readCheckboxes(brief).all;
-  if (criteria.length === 0) {
-    throw new Error(
-      `Stage Gate Failed (TRIAGE -> IMPLEMENT, quick lane): '01-brief.md' needs at least one '- [ ] <criterion>' acceptance criterion.`
-    );
-  }
-  const known = (config.components || []).map((c) => c.name);
-  const named = readList(brief, ['Component', 'Components']);
-  const components = named.length > 0 ? named : known.length > 1 ? ['all'] : null;
-  const unknown = (components || []).filter((c) => c !== 'all' && !known.includes(c));
-  if (unknown.length > 0) {
-    throw new Error(
-      `Stage Gate Failed (TRIAGE -> IMPLEMENT, quick lane): brief names unknown component(s) ${unknown.join(', ')} (known: ${known.join(', ')}).`
-    );
-  }
-  const seam = readField(brief, 'Seam') || 'The public interface named under Key interfaces in 01-brief.md';
-  const summary = readField(brief, 'Summary') || state.title;
-
-  const spec = `# Spec (quick lane)
-
-Generated from [01-brief.md](./01-brief.md) by the quick lane, which skips the SPEC stage.
-
-## Problem Statement
-${summary}
-
-## Testing Decisions
-- **Seam:** ${seam}
-- Tests assert the acceptance criteria in 01-brief.md through that seam.
-
-## Out of Scope
-See 01-brief.md.
-`;
-  fs.writeFileSync(path.join(runDir, '02-spec.md'), spec, 'utf8');
-
-  const ticket = ticketsOf(runDir, config).add({
-    slug: slugify(summary).slice(0, 40),
-    title: summary,
-    whatToBuild: summary,
-    seam,
-    components,
-    criteria,
-  });
-  return ticket.file;
-}
-
 export function advanceStage(rootDir, runId = 'latest') {
   const runDir = resolveRunDir(rootDir, runId);
   const state = JSON.parse(fs.readFileSync(path.join(runDir, 'state.json'), 'utf8'));
-
-  if (state.stage === 'TRIAGE') {
-    const briefPath = path.join(runDir, '01-brief.md');
-    if (!fs.existsSync(briefPath)) {
-      throw new Error(`Stage Gate Failed (TRIAGE -> SPEC): '01-brief.md' does not exist.`);
-    }
-    const brief = fs.readFileSync(briefPath, 'utf8');
-
-    const briefStatus = readField(brief, 'Status') || '';
-
-    // Check if triage investigator marked the brief as needing human clarification
-    if (/^needs-info/i.test(briefStatus)) {
-      state.status = 'WAITING_FOR_HUMAN';
-      state.waiting_reason =
-        'Triage identified open questions (Status: needs-info in 01-brief.md). Grill the user and update 01-brief.md to Status: ready-for-agent.';
-      state.history.push({
-        at: new Date().toISOString(),
-        event: 'GATE_PAUSED_NEEDS_INFO',
-        stage: 'TRIAGE',
-      });
-      return saveRunState(runDir, state);
-    }
-
-    if (/^wontfix/i.test(briefStatus)) {
-      state.stage = 'DONE';
-      state.status = 'COMPLETED';
-      state.history.push({
-        at: new Date().toISOString(),
-        event: 'CLOSED_WONTFIX',
-        stage: 'DONE',
-      });
-      return saveRunState(runDir, state);
-    }
-
-    const hasDesired = /desired behavior/i.test(brief);
-    const hasCriteria = /acceptance criteria/i.test(brief);
-    if (!hasDesired || !hasCriteria) {
-      throw new Error(
-        `Stage Gate Failed (TRIAGE -> SPEC): '01-brief.md' must include 'Desired behavior' and 'Acceptance criteria'.`
-      );
-    }
-
-    if (state.lane === 'quick') {
-      const ticketFile = writeQuickLaneSpec(runDir, state, brief, loadConfig(rootDir));
-      state.stage = 'IMPLEMENT';
-      state.status = 'ACTIVE';
-      state.waiting_reason = null;
-      state.history.push({
-        at: new Date().toISOString(),
-        event: 'ADVANCE_QUICK_LANE',
-        from: 'TRIAGE',
-        to: 'IMPLEMENT',
-        ticket: ticketFile,
-      });
-      return saveRunState(runDir, state);
-    }
-
-    state.stage = 'SPEC';
-    state.status = 'ACTIVE';
-    state.waiting_reason = null;
-    state.history.push({
-      at: new Date().toISOString(),
-      event: 'ADVANCE',
-      from: 'TRIAGE',
-      to: 'SPEC',
-    });
-    return saveRunState(runDir, state);
-  }
-
-  if (state.stage === 'SPEC') {
-    const specPath = path.join(runDir, '02-spec.md');
-    if (!fs.existsSync(specPath)) {
-      throw new Error(`Stage Gate Failed (SPEC -> IMPLEMENT): '02-spec.md' does not exist.`);
-    }
-    const spec = fs.readFileSync(specPath, 'utf8');
-    if (!/testing decisions|seam/i.test(spec)) {
-      throw new Error(
-        `Stage Gate Failed (SPEC -> IMPLEMENT): '02-spec.md' must document the agreed test seams ('Testing Decisions').`
-      );
-    }
-
-    const tickets = ticketsOf(runDir, loadConfig(rootDir));
-    if (tickets.list().length === 0) {
-      throw new Error(
-        `Stage Gate Failed (SPEC -> IMPLEMENT): At least one vertical slice ticket must exist in 'tickets/*.md'.`
-      );
-    }
-    const problems = tickets.problems();
-    if (problems.length > 0) {
-      throw new Error(`Stage Gate Failed (SPEC -> IMPLEMENT): ${problems.join('; ')}.`);
-    }
-
-    // In interactive mode, pause once for human approval of Spec & Seams before starting TDD loop
-    if (state.mode === 'interactive' && !state.spec_approved) {
-      state.status = 'WAITING_FOR_HUMAN';
-      state.waiting_reason =
-        'Confirm the Spec, Test Seams (02-spec.md), and Tracer-Bullet Tickets (tickets/*.md) with the user, then run approve.';
-      state.history.push({
-        at: new Date().toISOString(),
-        event: 'WAIT_SPEC_APPROVAL',
-        stage: 'SPEC',
-      });
-      return saveRunState(runDir, state);
-    }
-
-    state.stage = 'IMPLEMENT';
-    state.status = 'ACTIVE';
-    state.waiting_reason = null;
-    state.history.push({
-      at: new Date().toISOString(),
-      event: 'ADVANCE',
-      from: 'SPEC',
-      to: 'IMPLEMENT',
-    });
-    return saveRunState(runDir, state);
-  }
-
-  if (state.stage === 'IMPLEMENT') {
-    const frontier = openTickets(runDir).frontier();
-    if (!frontier.all_done) {
-      throw new Error(
-        `Stage Gate Failed (IMPLEMENT -> REVIEW): ${frontier.total - frontier.done.length} of ${frontier.total} ticket(s) are not yet 'done'.`
-      );
-    }
-
-    state.stage = 'REVIEW';
-    state.status = 'ACTIVE';
-    state.review_round = (state.review_round || 0) + 1;
-    state.history.push({
-      at: new Date().toISOString(),
-      event: 'ADVANCE',
-      from: 'IMPLEMENT',
-      to: 'REVIEW',
-      review_round: state.review_round,
-    });
-    return saveRunState(runDir, state);
-  }
-
-  if (state.stage === 'REVIEW') {
-    const round = state.review_round || 1;
-    const axes = reviewAxes(state);
-    const reports = axes.map((axis) => ({
-      axis,
-      file: `reviews/round-${round}-${axis}.md`,
-      ...parseReviewReport(path.join(runDir, 'reviews', `round-${round}-${axis}.md`)),
-    }));
-
-    const missing = reports.filter((r) => !r.exists);
-    if (missing.length > 0) {
-      throw new Error(
-        `Stage Gate Failed (REVIEW): ${reports.map((r) => `'${r.file}'`).join(', ')} must all exist (missing: ${missing.map((r) => r.file).join(', ')}).`
-      );
-    }
-    if (reports.some((r) => !r.verdict)) {
-      throw new Error(
-        `Stage Gate Failed (REVIEW): every review file must declare '**Verdict:** PASS' or '**Verdict:** FAIL'.`
-      );
-    }
-
-    if (reports.every((r) => r.verdict === 'PASS')) {
-      state.stage = 'PR';
-      state.status = 'ACTIVE';
-      state.history.push({
-        at: new Date().toISOString(),
-        event: 'REVIEW_PASSED',
-        round,
-        axes,
-        from: 'REVIEW',
-        to: 'PR',
-      });
-      return saveRunState(runDir, state);
-    }
-
-    // At least one axis failed
-    if (round >= (state.max_review_rounds || 3)) {
-      state.status = 'BLOCKED_NEEDS_HUMAN';
-      state.blocked_reason = `Review failed at Round ${round} (max_review_rounds=${state.max_review_rounds} reached). Human review required.`;
-      state.history.push({
-        at: new Date().toISOString(),
-        event: 'REVIEW_MAX_ROUNDS_EXCEEDED',
-        round,
-      });
-      return saveRunState(runDir, state);
-    }
-
-    // Create a remediation ticket in tickets/ so a fresh slice-builder fixes the findings
-    const failed = reports.filter((r) => r.verdict === 'FAIL');
-    const label = (axis) => axis.charAt(0).toUpperCase() + axis.slice(1);
-    const combinedFindings = failed.flatMap((r) =>
-      r.findings.filter((f) => !/^(none|n\/a)\b/i.test(f)).map((f) => `[${label(r.axis)}] ${f}`)
-    );
-    const links = reports.map((r) => `[round-${round}-${r.axis}.md](../${r.file})`).join(', ');
-    const fixConfig = loadConfig(rootDir);
-    const remediation = ticketsOf(runDir, fixConfig).add({
-      slug: `review-round-${round}-fixes`,
-      title: `Remediation for Review Round ${round}`,
-      whatToBuild: `Resolve all findings flagged in Review Round ${round} (${links}).`,
-      seam: 'Existing seams from 02-spec.md',
-      components: (fixConfig.components || []).length > 1 ? ['all'] : null,
-      testChange: 'not-required — review fixes may be refactors; add a test for any behavioural fix',
-      criteria:
-        combinedFindings.length > 0
-          ? combinedFindings
-          : [`Resolve all findings in ${failed.map((r) => r.file).join(' and ')}`],
-    });
-
-    state.stage = 'IMPLEMENT';
-    state.status = 'ACTIVE';
-    state.history.push({
-      at: new Date().toISOString(),
-      event: 'REVIEW_FAILED_REMEDIATION_CREATED',
-      round,
-      failed_axes: failed.map((r) => r.axis),
-      remediation_ticket: remediation.id,
-      from: 'REVIEW',
-      to: 'IMPLEMENT',
-    });
-    return saveRunState(runDir, state);
-  }
-
-  if (state.stage === 'PR') {
-    const prPath = path.join(runDir, '05-pr.md');
-    if (!fs.existsSync(prPath)) {
-      throw new Error(`Stage Gate Failed (PR -> DONE): '05-pr.md' does not exist.`);
-    }
-    state.stage = 'DONE';
-    state.status = 'COMPLETED';
-    state.history.push({
-      at: new Date().toISOString(),
-      event: 'ADVANCE',
-      from: 'PR',
-      to: 'DONE',
-    });
-    return saveRunState(runDir, state);
-  }
-
-  return saveRunState(runDir, state);
+  return saveRunState(runDir, pipeline.advance({ runDir, state, config: loadConfig(rootDir) }));
 }
 
 /**
- * Record human approval to clear WAITING_FOR_HUMAN and advance if waiting at SPEC gate.
+ * Record human approval to clear WAITING_FOR_HUMAN, and advance when the current Stage was the
+ * one waiting for approval.
  */
 export function approveRun(rootDir, runId = 'latest', note = 'Approved by user') {
   const runDir = resolveRunDir(rootDir, runId);
-  const state = JSON.parse(fs.readFileSync(path.join(runDir, 'state.json'), 'utf8'));
-
-  state.status = 'ACTIVE';
-  state.waiting_reason = null;
-  state.blocked_reason = null;
-  if (state.stage === 'SPEC') {
-    state.spec_approved = true;
-  }
+  const { state, advance } = pipeline.approve(JSON.parse(fs.readFileSync(path.join(runDir, 'state.json'), 'utf8')));
 
   state.decisions = state.decisions || [];
   state.decisions.push({
@@ -1377,10 +925,7 @@ export function approveRun(rootDir, runId = 'latest', note = 'Approved by user')
 
   saveRunState(runDir, state);
 
-  // If we were at the SPEC gate waiting for human approval, automatically advance to IMPLEMENT
-  if (state.stage === 'SPEC' && state.spec_approved) {
-    return advanceStage(rootDir, state.run_id);
-  }
+  if (advance) return advanceStage(rootDir, state.run_id);
   return getRunStatus(rootDir, state.run_id);
 }
 
