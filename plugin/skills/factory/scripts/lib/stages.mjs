@@ -10,16 +10,18 @@ import { openTickets, slugify } from './tickets.mjs';
 const gateFailed = (from, to, message) =>
   new Error(`Stage Gate Failed (${to ? `${from} -> ${to}` : from}): ${message}`);
 
-/** Everything a Stage needs about the run it is judging. */
-function contextOf({ runDir, state, config }) {
-  const components = (config?.components || []).map((c) => c.name);
-  const tickets = openTickets(runDir, { components });
+/** A run's tickets, knowing the repo's Component names (for each ticket's Component fallback). */
+export function ticketsFor(runDir, config) {
+  return openTickets(runDir, { components: (config?.components || []).map((c) => c.name) });
+}
+
+/** Everything a Stage needs about the run it is judging. Callers may pass tickets they already opened. */
+function contextOf({ runDir, state, config, tickets }) {
   return {
     runDir,
     state,
-    config: config || { components: [] },
-    components,
-    tickets,
+    components: (config?.components || []).map((c) => c.name),
+    tickets: tickets || ticketsFor(runDir, config),
     exists: (rel) => fs.existsSync(path.join(runDir, rel)),
     read: (rel) => fs.readFileSync(path.join(runDir, rel), 'utf8'),
   };
@@ -182,20 +184,18 @@ const IMPLEMENT = {
   next(ctx, act) {
     const frontier = ctx.tickets.frontier();
     if (frontier.all_done) return act.advance('All tickets are done. Run advance to enter review.');
-    const { cli, piRunner, promptFile, packsFor } = act.dispatch;
+    const { cli, packsFor } = act.dispatch;
     const id = ctx.state.run_id;
     const slice = (t, action, summary, extra = {}) => ({
+      ...act.spawn('slice-builder', summary, {
+        ticket: t.id,
+        ticket_file: `tickets/${t.file}`,
+        components: t.components,
+        packs: packsFor(t.components),
+        complete_command: `${cli} complete-ticket ${id} ${t.id} --commit <sha> --verification "<RED->GREEN summary>"`,
+        ...extra,
+      }),
       action,
-      subagent: 'slice-builder',
-      prompt_file: promptFile('slice-builder'),
-      pi_runner: piRunner,
-      ticket: t.id,
-      ticket_file: `tickets/${t.file}`,
-      components: t.components,
-      packs: packsFor(t.components),
-      complete_command: `${cli} complete-ticket ${id} ${t.id} --commit <sha> --verification "<RED->GREEN summary>"`,
-      summary,
-      ...extra,
     });
     const [claimed] = frontier.claimed;
     if (claimed) {

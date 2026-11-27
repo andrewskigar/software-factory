@@ -10,8 +10,24 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseFrontmatter } from './lib/harness.mjs';
 
-const READ_ONLY_AGENTS = new Set(['standards-reviewer', 'spec-reviewer', 'security-reviewer', 'interface-explorer']);
+const AGENTS_DIR = fileURLToPath(new URL('../agents/', import.meta.url));
+let readOnlyAgents = null;
+
+/** Agents whose declared `access` (in the skill's agents/*.md) is readonly or report. Read once, on first need. */
+function isReadOnlyAgent(name) {
+  if (!readOnlyAgents) {
+    readOnlyAgents = new Set();
+    const files = fs.existsSync(AGENTS_DIR) ? fs.readdirSync(AGENTS_DIR).filter((f) => f.endsWith('.md')) : [];
+    for (const file of files) {
+      const { meta } = parseFrontmatter(fs.readFileSync(path.join(AGENTS_DIR, file), 'utf8'));
+      if (meta.access === 'readonly' || meta.access === 'report') readOnlyAgents.add(meta.name || file.slice(0, -3));
+    }
+  }
+  return readOnlyAgents.has(name);
+}
+
 const EDIT_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
 
 // Tool names per harness, mapped onto the Claude Code vocabulary evaluate() reasons about.
@@ -82,14 +98,17 @@ function gitSubcommand(tokens) {
 /** Returns a denial reason, or null to allow. */
 export function evaluate(rawInput, { projectDir } = {}) {
   const input = normalizeToolCall(rawInput);
+  const agent = input.agent_type || null;
+  const readOnly = Boolean(agent) && isReadOnlyAgent(agent);
+  const toolInput = input.tool_input || {};
+  const isBash = input.tool_name === 'Bash';
+  // Most calls need no rule at all: skip the filesystem walk for them.
+  if (!readOnly && !(isBash && /\bgit\b/.test(toolInput.command || ''))) return null;
   const root = findFactoryRoot(projectDir || input.cwd);
   if (!root) return null;
-  const agent = input.agent_type || null;
-  const readOnly = agent && READ_ONLY_AGENTS.has(agent);
-  const toolInput = input.tool_input || {};
 
-  if (input.tool_name === 'Bash') {
-    const baseBranch = readBaseBranch(root);
+  if (isBash) {
+    let baseBranch;
     for (const tokens of simpleCommands(toolInput.command || '')) {
       const git = gitSubcommand(tokens);
       if (!git) continue;
@@ -101,6 +120,7 @@ export function evaluate(rawInput, { projectDir } = {}) {
         if (args.some((a) => a === '--force' || a === '-f' || a.startsWith('--force-with-lease') || a.startsWith('--force-if-includes') || /^\+/.test(a))) {
           return 'Factory guard: force-pushing is not allowed from a factory run. Push new commits instead.';
         }
+        if (baseBranch === undefined) baseBranch = readBaseBranch(root);
         if (baseBranch && args.some((a) => a === baseBranch || a.endsWith(`:${baseBranch}`) || a === `refs/heads/${baseBranch}`)) {
           return `Factory guard: pushing to the base branch '${baseBranch}' is not allowed; push the run branch and open a PR.`;
         }
@@ -112,7 +132,7 @@ export function evaluate(rawInput, { projectDir } = {}) {
     return null;
   }
 
-  if (readOnly && EDIT_TOOLS.has(input.tool_name)) {
+  if (EDIT_TOOLS.has(input.tool_name)) {
     const target = toolInput.file_path || '';
     const resolved = path.resolve(input.cwd || root, target);
     const rel = path.relative(root, resolved).replace(/\\/g, '/');
@@ -137,7 +157,9 @@ function main() {
       process.exit(0);
     }
     const reason = evaluate(input, { projectDir: process.env.CLAUDE_PROJECT_DIR });
-    if (reason && process.argv.includes('--harness') && process.argv.includes('antigravity')) {
+    const harnessFlag = process.argv.indexOf('--harness');
+    const harness = harnessFlag >= 0 ? process.argv[harnessFlag + 1] : 'claude';
+    if (reason && harness === 'antigravity') {
       // Antigravity PreToolUse hooks return a decision object (antigravity.google/docs/hooks).
       process.stdout.write(JSON.stringify({ decision: 'deny', reason }));
       process.stderr.write(`${reason}

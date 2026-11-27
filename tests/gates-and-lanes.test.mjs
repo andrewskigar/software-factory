@@ -4,8 +4,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import os from 'node:os';
-import { execFileSync } from 'node:child_process';
 
 import {
   setupFactory,
@@ -17,35 +15,13 @@ import {
   resolveRunDir,
   verifyRun,
 } from '../.agents/skills/factory/scripts/factory-state.mjs';
-import { driveToImplement, ticket, tickCriteria } from './support.mjs';
+import { PASS, SPEC, driveToImplement, git, makeGitRepo, ticket, tickCriteria, write } from './support.mjs';
 
-const PASS = 'node -e "process.exit(0)"';
 const FAIL = 'node -e "console.error(\'old lint debt\'); process.exit(1)"';
-
-function git(cwd, ...args) {
-  return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
-}
-
-function write(root, rel, content) {
-  const file = path.join(root, rel);
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, typeof content === 'string' ? content : JSON.stringify(content, null, 2));
-}
 
 /** Git repo on master whose .factory/config.json is committed-ignored and written by the caller. */
 function makeRepo(t, files = {}) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'factory-gate-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  git(dir, 'init', '-q', '-b', 'master');
-  git(dir, 'config', 'user.email', 'factory@example.com');
-  git(dir, 'config', 'user.name', 'Factory Test');
-  git(dir, 'config', 'commit.gpgsign', 'false');
-  write(dir, '.gitignore', '.factory/\n');
-  write(dir, 'README.md', '# app\n');
-  for (const [rel, content] of Object.entries(files)) write(dir, rel, content);
-  git(dir, 'add', '-A');
-  git(dir, 'commit', '-q', '-m', 'initial');
-  return dir;
+  return makeGitRepo(t, { prefix: 'factory-gate-', files: { '.gitignore': '.factory/\n', ...files } });
 }
 
 function commitFiles(repo, files, message = 'slice') {
@@ -69,7 +45,6 @@ const component = (name, p, commands, scoped = {}) => ({
 });
 
 const BRIEF = '**Status:** ready-for-agent\n**Summary:** Round discounts half-even\n**Seam:** `applyDiscount(cart)`\n**Desired behavior:** X\n**Acceptance criteria:**\n- [ ] rounds 2.345 to 2.34\n- [ ] rounds 2.355 to 2.36\n';
-const SPEC = '## Testing Decisions\n- **Seam:** `applyDiscount`\n';
 
 
 test('gate: rejects a dirty tree, a commit that is not new, and a slice without a test change', (t) => {

@@ -2,8 +2,8 @@
 // frameworks, project type, and the verification commands whose tools are actually installed.
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { git } from './git.mjs';
 
 /** Root of the factory skill bundle (the folder holding SKILL.md). */
 export const SKILL_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -66,24 +66,11 @@ function exists(...segments) {
 }
 
 /** "^8.2 || ^8.3" → "8.2", ">=3.11,<4" → "3.11", "1.22.1" → "1.22". */
-export function parseMinVersion(constraint) {
+function parseMinVersion(constraint) {
   if (!constraint) return null;
   const match = String(constraint).match(/(\d+)(?:\.(\d+))?/);
   if (!match) return null;
   return match[2] !== undefined ? `${match[1]}.${match[2]}` : match[1];
-}
-
-/** Compare dotted versions numerically: returns true when version >= minimum. */
-export function versionAtLeast(version, minimum) {
-  if (!version) return false;
-  const a = String(version).split('.').map(Number);
-  const b = String(minimum).split('.').map(Number);
-  for (let i = 0; i < Math.max(a.length, b.length); i++) {
-    const left = a[i] || 0;
-    const right = b[i] || 0;
-    if (left !== right) return left > right;
-  }
-  return true;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -427,6 +414,9 @@ export function packsFor(component) {
   return packs;
 }
 
+/** TypeScript and JavaScript are one family: one toolchain, one component per folder. */
+export const languageFamily = (language) => (language === 'typescript' ? 'javascript' : language);
+
 /**
  * Find every component in the repo. A nested manifest of a language already claimed by an ancestor
  * folder is treated as a workspace member of that ancestor (npm/pnpm workspaces, Go multi-module).
@@ -441,16 +431,14 @@ export function detectComponents(rootDir, { maxDepth = 2 } = {}) {
     for (const detector of DETECTORS) {
       const component = detector(abs, rootDir);
       if (!component) continue;
-      const family = component.language === 'typescript' ? 'javascript' : component.language;
-      const claimed = found.some(
-        (c) => (c.language === 'typescript' ? 'javascript' : c.language) === family && isAncestorPath(c.path, rel)
-      );
+      const family = languageFamily(component.language);
+      const claimed = found.some((c) => languageFamily(c.language) === family && isAncestorPath(c.path, rel));
       if (claimed) continue;
       here.push({ ...component, path: rel });
     }
-    const nonJs = here.filter((c) => c.language !== 'javascript' && c.language !== 'typescript');
+    const nonJs = here.filter((c) => languageFamily(c.language) !== 'javascript');
     for (const component of here) {
-      const isJs = component.language === 'javascript' || component.language === 'typescript';
+      const isJs = languageFamily(component.language) === 'javascript';
       if (isJs && nonJs.length > 0) {
         const realFrontend =
           component.frameworks.length > 0 || component.commands.test || exists(abs, 'tsconfig.json');
@@ -463,7 +451,7 @@ export function detectComponents(rootDir, { maxDepth = 2 } = {}) {
 }
 
 function assignNames(components) {
-  const familyName = (c) => (c.language === 'typescript' || c.language === 'javascript' ? 'js' : c.language);
+  const familyName = (c) => (languageFamily(c.language) === 'javascript' ? 'js' : c.language);
   const used = new Set();
   return components.map((c) => {
     let base;
@@ -489,11 +477,8 @@ const SOURCE_EXT = /\.(php|py|go|rs|js|jsx|ts|tsx|mjs|cjs|vue|svelte)$/i;
  * follow the existing local style first and apply the packs to new code only.
  */
 export function detectStrictness(rootDir) {
-  try {
-    const listed = execFileSync('git', ['ls-files'], { cwd: rootDir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
-    const sourceFiles = listed.split(/\r?\n/).filter((f) => SOURCE_EXT.test(f) && !f.startsWith('.agents/') && !f.startsWith('.claude/'));
-    return sourceFiles.length > 30 ? 'brownfield' : 'greenfield';
-  } catch {
-    return 'greenfield';
-  }
+  const listed = git(rootDir, ['ls-files']);
+  if (listed === null) return 'greenfield';
+  const sourceFiles = listed.split(/\r?\n/).filter((f) => SOURCE_EXT.test(f) && !f.startsWith('.agents/') && !f.startsWith('.claude/'));
+  return sourceFiles.length > 30 ? 'brownfield' : 'greenfield';
 }

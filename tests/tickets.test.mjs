@@ -3,14 +3,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import os from 'node:os';
 
 import { openTickets } from '../.agents/skills/factory/scripts/lib/tickets.mjs';
+import { tmpDir } from './support.mjs';
 
 /** A run folder whose tickets/ holds the given { fileName: markdown } files. */
 function runWith(t, files = {}) {
-  const runDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tickets-test-'));
-  t.after(() => fs.rmSync(runDir, { recursive: true, force: true }));
+  const runDir = tmpDir(t, 'tickets-test-');
   fs.mkdirSync(path.join(runDir, 'tickets'));
   for (const [name, md] of Object.entries(files)) fs.writeFileSync(path.join(runDir, 'tickets', name), md);
   return runDir;

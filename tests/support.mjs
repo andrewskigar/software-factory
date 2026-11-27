@@ -1,14 +1,52 @@
-// Shared fixtures for tests that drive a Factory Run through its commands.
+// Shared fixtures for the tests: temp folders, git repos, and a Factory Run driven through its commands.
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 import { advanceStage, initRun, resolveRunDir } from '../.agents/skills/factory/scripts/factory-state.mjs';
 
+/** A verification command that always passes. */
+export const PASS = 'node -e "process.exit(0)"';
+
+/** A fresh temp folder, removed when the test ends. */
+export function tmpDir(t, prefix = 'factory-test-') {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+/** Write a file (objects as pretty JSON), creating its folders. */
+export function write(root, rel, content) {
+  const file = path.join(root, rel);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, typeof content === 'string' ? content : JSON.stringify(content, null, 2));
+}
+
+export function git(cwd, ...args) {
+  return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+}
+
+/** A temp git repo on `branch` with one commit holding README.md plus `files`. */
+export function makeGitRepo(t, { branch = 'master', files = {}, prefix = 'factory-git-' } = {}) {
+  const dir = tmpDir(t, prefix);
+  git(dir, 'init', '-q', '-b', branch);
+  git(dir, 'config', 'user.email', 'factory@example.com');
+  git(dir, 'config', 'user.name', 'Factory Test');
+  git(dir, 'config', 'commit.gpgsign', 'false');
+  write(dir, 'README.md', '# app\n');
+  for (const [rel, content] of Object.entries(files)) write(dir, rel, content);
+  git(dir, 'add', '-A');
+  git(dir, 'commit', '-q', '-m', 'initial');
+  return dir;
+}
+
 const BRIEF =
   '**Status:** ready-for-agent\n**Summary:** Round discounts half-even\n**Seam:** `applyDiscount(cart)`\n' +
   '**Desired behavior:** X\n**Acceptance criteria:**\n- [ ] rounds 2.345 to 2.34\n';
-const SPEC = '## Testing Decisions\n- **Seam:** `applyDiscount`\n';
+/** A 02-spec.md that passes the SPEC gate. */
+export const SPEC = '## Testing Decisions\n- **Seam:** `applyDiscount`\n';
 
 /** Markdown for a Tracer-Bullet Ticket in the spec-architect template. `box: 'x'` pre-ticks its criterion. */
 export function ticket(id, { blockedBy = 'None', component, extra = '', box = ' ' } = {}) {

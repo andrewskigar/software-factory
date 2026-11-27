@@ -27,8 +27,10 @@ export const PI_TOOLS = {
   orchestrating: ['read', 'bash', 'edit', 'write', 'grep', 'find', 'ls'],
 };
 
+const TOOLS = { antigravity: ANTIGRAVITY_TOOLS, pi: PI_TOOLS };
+
 export function toolsFor(harness, access) {
-  const table = harness === 'antigravity' ? ANTIGRAVITY_TOOLS : harness === 'pi' ? PI_TOOLS : null;
+  const table = TOOLS[harness];
   if (!table) throw new Error(`Unknown harness '${harness}'`);
   const tools = table[access];
   if (!tools) throw new Error(`Unknown access level '${access}' (use ${ACCESS_LEVELS.join(', ')})`);
@@ -68,6 +70,14 @@ export default function factoryGuard(pi: any) {
   });
 }
 `;
+}
+
+/**
+ * Claude Code PreToolUse entry running the shared guard; used by the plugin's hooks.json and the
+ * installer's settings.json merge, so both guard the same tools.
+ */
+export function claudeGuardHook(guardCommand) {
+  return { matcher: 'Bash|Write|Edit|MultiEdit|NotebookEdit', hooks: [{ type: 'command', command: guardCommand }] };
 }
 
 /** Antigravity hooks.json entry (antigravity.google/docs/hooks) running the shared guard. */

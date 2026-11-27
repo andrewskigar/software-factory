@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import {
   ACCESS_LEVELS,
   PI_PROMPT_TEMPLATE,
+  claudeGuardHook,
   piGuardExtension,
   toolsFor,
 } from '../.agents/skills/factory/scripts/lib/harness.mjs';
@@ -28,8 +29,6 @@ export const GENERATED_ROOTS = [
   'plugin',
   'pi',
 ];
-
-const GUARD_MATCHER = 'Bash|Write|Edit|MultiEdit|NotebookEdit';
 
 function readLf(filePath) {
   return fs.readFileSync(filePath, 'utf8').replace(/\r\n/g, '\n');
@@ -168,17 +167,7 @@ export function renderAll() {
     JSON.stringify(
       {
         hooks: {
-          PreToolUse: [
-            {
-              matcher: GUARD_MATCHER,
-              hooks: [
-                {
-                  type: 'command',
-                  command: 'node "${CLAUDE_PLUGIN_ROOT}/skills/factory/scripts/factory-guard.mjs"',
-                },
-              ],
-            },
-          ],
+          PreToolUse: [claudeGuardHook('node "${CLAUDE_PLUGIN_ROOT}/skills/factory/scripts/factory-guard.mjs"')],
         },
       },
       null,

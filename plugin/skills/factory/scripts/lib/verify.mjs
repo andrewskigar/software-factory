@@ -2,18 +2,11 @@
 // a run changed, honouring a baseline of checks that were already failing before the run started.
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { STEPS } from './detect.mjs';
+import { git, isGitRepo } from './git.mjs';
 
 const LAST_OUTPUT_LINES = 40;
-
-function git(cwd, args) {
-  try {
-    return execFileSync('git', args, { cwd, stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8' }).trim();
-  } catch {
-    return null;
-  }
-}
 
 /**
  * cmd.exe reads `/` in the program token as a switch, so `vendor/bin/phpunit` fails on Windows.
@@ -32,8 +25,8 @@ export function normalizeCommandForPlatform(command, platform = process.platform
  * Files this run changed (committed since baseSha, staged, unstaged, or untracked), relative to
  * rootDir, excluding factory bookkeeping. Returns null outside git or without a base.
  */
-export function changedFiles(rootDir, baseSha) {
-  if (!baseSha || git(rootDir, ['rev-parse', '--is-inside-work-tree']) !== 'true') return null;
+function changedFiles(rootDir, baseSha) {
+  if (!baseSha || !isGitRepo(rootDir)) return null;
   const lists = [
     git(rootDir, ['diff', '--name-only', '--relative', '--diff-filter=ACMR', `${baseSha}...HEAD`]),
     git(rootDir, ['diff', '--name-only', '--relative', '--diff-filter=ACMR', 'HEAD']),
@@ -50,7 +43,7 @@ export function changedFiles(rootDir, baseSha) {
 }
 
 /** Narrow repo-relative files to one component: inside its folder, matching its extensions, still on disk. */
-export function filesForComponent(rootDir, files, component) {
+function filesForComponent(rootDir, files, component) {
   const prefix = component.path && component.path !== '.' ? `${component.path.replace(/\/+$/, '')}/` : '';
   const extensions = component.extensions || null;
   return files
@@ -60,13 +53,13 @@ export function filesForComponent(rootDir, files, component) {
     .map((f) => f.slice(prefix.length));
 }
 
-export function substitutePlaceholders(command, { files = [], baseSha = null } = {}) {
+function substitutePlaceholders(command, { files = [], baseSha = null } = {}) {
   return command
     .replace(/\{files\}/g, files.map((f) => `"${f}"`).join(' '))
     .replace(/\{base_sha\}/g, baseSha || 'HEAD');
 }
 
-export function runShellCommand(command, cwd, timeoutMs) {
+function runShellCommand(command, cwd, timeoutMs) {
   const startedAt = Date.now();
   const proc = spawnSync(normalizeCommandForPlatform(command), {
     cwd,
@@ -125,12 +118,16 @@ export function runVerification(rootDir, config, options = {}) {
 
   const failingAtBaseline = new Set(options.baseline?.failing || []);
   const preferScoped = options.scope === 'ticket' && config.ticket_verification === 'scoped';
-  const changed = changedFiles(rootDir, options.baseSha);
+  // Changed files cost several git calls; only work them out once a step actually goes scoped.
+  let changed;
+  const changedOnce = () => (changed === undefined ? (changed = changedFiles(rootDir, options.baseSha)) : changed);
   const results = [];
   const skipped = [];
 
   for (const component of targets) {
     const cwd = path.resolve(rootDir, component.path || '.');
+    let componentFiles;
+    const componentFilesOnce = () => (componentFiles ??= filesForComponent(rootDir, changedOnce(), component));
     const prepare = component.commands?.prepare;
     if (prepare) {
       const res = runShellCommand(prepare, cwd, timeoutFor(config));
@@ -144,14 +141,14 @@ export function runVerification(rootDir, config, options = {}) {
       const scoped = component.scoped_commands?.[step] || null;
       if (!full && !scoped) continue;
       const atBaseline = failingAtBaseline.has(`${component.name}:${step}`);
-      const useScoped = Boolean(scoped && changed && (atBaseline || preferScoped || !full));
+      const useScoped = Boolean(scoped && (atBaseline || preferScoped || !full) && changedOnce());
 
       let command = full;
       let mode = 'full';
       if (useScoped) {
         mode = 'scoped';
         if (scoped.includes('{files}')) {
-          const files = filesForComponent(rootDir, changed, component);
+          const files = componentFilesOnce();
           if (files.length === 0) {
             skipped.push({ component: component.name, step, reason: 'no changed files in this component' });
             continue;

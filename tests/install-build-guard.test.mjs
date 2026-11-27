@@ -3,11 +3,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import os from 'node:os';
 
 import { check as checkBuild, renderAll } from '../scripts/build.mjs';
 import { installFactory, mergeClaudeSettings } from '../scripts/install-factory.mjs';
 import { evaluate } from '../.agents/skills/factory/scripts/factory-guard.mjs';
+import { tmpDir } from './support.mjs';
 
 const SOURCE_ROOT = path.resolve(import.meta.dirname, '..');
 const AGENTS = [
@@ -21,11 +21,7 @@ const AGENTS = [
   'triage-investigator',
 ];
 
-function tmp(t, prefix = 'factory-inst-') {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  return dir;
-}
+const tmp = (t, prefix = 'factory-inst-') => tmpDir(t, prefix);
 
 function makeProject(t) {
   const dir = tmp(t);

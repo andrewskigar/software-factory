@@ -4,9 +4,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import os from 'node:os';
 
 import { advance, approve, nextAction, PIPELINE } from '../.agents/skills/factory/scripts/lib/stages.mjs';
+import { SPEC as SPEC_MD, tmpDir } from './support.mjs';
 
 const DISPATCH = {
   cli: 'FACTORY',
@@ -17,8 +17,7 @@ const DISPATCH = {
 
 /** A run folder holding `files` ({ relPath: markdown }) and a run at `state`. */
 function runAt(t, state, files = {}, components = ['app']) {
-  const runDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stages-test-'));
-  t.after(() => fs.rmSync(runDir, { recursive: true, force: true }));
+  const runDir = tmpDir(t, 'stages-test-');
   fs.mkdirSync(path.join(runDir, 'tickets'));
   fs.mkdirSync(path.join(runDir, 'reviews'));
   for (const [rel, md] of Object.entries(files)) fs.writeFileSync(path.join(runDir, rel), md);
@@ -107,7 +106,6 @@ test('advance returns a new state and leaves the given one untouched', (t) => {
   assert.deepEqual(run.state.history, []);
 });
 
-const SPEC_MD = '## Testing Decisions\n- **Seam:** `applyDiscount`\n';
 const TICKET = (id, extra = '') => `# ${id}: Slice ${id}\n**Seam:** \`fn\`\n${extra}**Status:** ready-for-agent\n- [ ] works\n`;
 
 test('SPEC dispatches spec-architect with every pack until the spec and tickets exist', (t) => {

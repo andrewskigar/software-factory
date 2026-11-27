@@ -15,10 +15,9 @@ import {
   approveRun,
   recordDecision,
 } from '../.agents/skills/factory/scripts/factory-state.mjs';
-import { tickCriteria } from './support.mjs';
+import { PASS as PASS_CMD, tickCriteria, tmpDir } from './support.mjs';
 
 // Verification commands that always pass, so lifecycle tests don't depend on real toolchains.
-const PASS_CMD = 'node -e "process.exit(0)"';
 const VERIFY_PASS = { testCmd: PASS_CMD, typecheckCmd: PASS_CMD, lintCmd: PASS_CMD };
 
 function makeTempRepo() {
@@ -352,11 +351,7 @@ test('Slice 7: Guardrails — circular dependency detection, unchecked criteria 
 });
 
 test('Slice 8: setupFactory detects language, packs and installed tools across PHP, TypeScript, Python, Go, and Rust', (t) => {
-  const tmp = (prefix) => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-    return dir;
-  };
+  const tmp = (prefix) => tmpDir(t, prefix);
   const only = (cfg) => {
     assert.equal(cfg.components.length, 1);
     return cfg.components[0];

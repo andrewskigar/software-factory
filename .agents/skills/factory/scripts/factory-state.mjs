@@ -1,58 +1,23 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   SKILL_DIR,
   canonicalLanguage,
   detectComponents,
   detectStrictness,
+  languageFamily,
   packsFor,
 } from './lib/detect.mjs';
+import { git, gitOrThrow, isGitRepo } from './lib/git.mjs';
 import { captureBaseline, isTestFile, runVerification, selectComponents } from './lib/verify.mjs';
-import { openTickets, slugify } from './lib/tickets.mjs';
+import { slugify } from './lib/tickets.mjs';
 import * as pipeline from './lib/stages.mjs';
 
-export { detectComponents, SKILL_DIR } from './lib/detect.mjs';
-export { normalizeCommandForPlatform, runVerification, captureBaseline } from './lib/verify.mjs';
-export { slugify } from './lib/tickets.mjs';
-
-/**
- * Run git with an argument array (no shell, so quoting is identical on Windows and POSIX).
- * Returns trimmed stdout, or null when git fails or is not installed.
- */
-function git(cwd, args) {
-  try {
-    return execFileSync('git', args, {
-      cwd,
-      stdio: ['ignore', 'pipe', 'ignore'],
-      encoding: 'utf8',
-    }).trim();
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Run git and throw a readable error (including git's stderr) when it fails.
- */
-function gitOrThrow(cwd, args, context) {
-  try {
-    return execFileSync('git', args, {
-      cwd,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      encoding: 'utf8',
-    }).trim();
-  } catch (err) {
-    const stderr = String(err.stderr || err.message || '').trim();
-    throw new Error(`${context}: git ${args.join(' ')} failed. ${stderr}`);
-  }
-}
-
-function isGitRepo(cwd) {
-  return git(cwd, ['rev-parse', '--is-inside-work-tree']) === 'true';
-}
+// Re-exported for the tests, which drive detection through this entry point.
+export { detectComponents } from './lib/detect.mjs';
+export { normalizeCommandForPlatform } from './lib/verify.mjs';
 
 function localBranchExists(cwd, name) {
   return git(cwd, ['rev-parse', '--verify', '--quiet', `refs/heads/${name}`]) !== null;
@@ -78,7 +43,7 @@ function writeFileAtomic(filePath, content) {
  * Detect the branch PRs should target. A configured branch is kept only if it actually exists,
  * so a stale default (e.g. 'main' in a 'master' repo) is corrected on the next setup.
  */
-export function detectBaseBranch(rootDir, configuredBranch = null) {
+function detectBaseBranch(rootDir, configuredBranch = null) {
   if (!isGitRepo(rootDir)) return configuredBranch ?? 'main';
   if (configuredBranch && branchExists(rootDir, configuredBranch)) return configuredBranch;
 
@@ -127,7 +92,7 @@ function normalizeComponent(component) {
  * Accept both config v2 (components) and v1 (single top-level language + *_cmd fields).
  * A v1 config becomes one component at the repo root, so old installs keep working.
  */
-export function normalizeConfig(raw) {
+function normalizeConfig(raw) {
   if (!raw) return null;
   if (Array.isArray(raw.components)) {
     return { ...CONFIG_DEFAULTS, ...raw, version: 2, components: raw.components.map(normalizeComponent) };
@@ -142,7 +107,13 @@ export function normalizeConfig(raw) {
   return { ...CONFIG_DEFAULTS, ...rest, version: 2, components: [component] };
 }
 
-const languageFamily = (language) => (language === 'typescript' ? 'javascript' : language);
+const configPathOf = (rootDir) => path.join(rootDir, '.factory', 'config.json');
+
+/** .factory/config.json normalised to v2, or null when the repo has none yet. */
+function readConfig(rootDir) {
+  const configPath = configPathOf(rootDir);
+  return fs.existsSync(configPath) ? normalizeConfig(JSON.parse(fs.readFileSync(configPath, 'utf8'))) : null;
+}
 
 /** User-set values win (including `false` = disabled); null means "detect". */
 function mergeCommandSet(existing = {}, detected = {}) {
@@ -235,13 +206,8 @@ function parseSecurityOption(value) {
  * .factory/config.json. Values the user already set are kept; only nulls are re-detected.
  */
 export function setupFactory(rootDir, options = {}) {
-  const factoryDir = path.join(rootDir, '.factory');
-  fs.mkdirSync(path.join(factoryDir, 'runs'), { recursive: true });
-
-  const configPath = path.join(factoryDir, 'config.json');
-  const existing = fs.existsSync(configPath)
-    ? normalizeConfig(JSON.parse(fs.readFileSync(configPath, 'utf8')))
-    : null;
+  fs.mkdirSync(path.join(rootDir, '.factory', 'runs'), { recursive: true });
+  const existing = readConfig(rootDir);
 
   let components = mergeComponents(existing?.components || [], detectComponents(rootDir));
   if (components.length === 0) {
@@ -265,23 +231,23 @@ export function setupFactory(rootDir, options = {}) {
     }
   }
 
+  const D = CONFIG_DEFAULTS;
   const config = {
-    ...CONFIG_DEFAULTS,
     ...(existing || {}),
     version: 2,
     tracker,
     base_branch: options.baseBranch ?? detectBaseBranch(rootDir, existing?.base_branch ?? null),
-    default_mode: options.mode ?? existing?.default_mode ?? 'interactive',
-    max_review_rounds: Number(options.maxReviewRounds ?? existing?.max_review_rounds ?? 3),
+    default_mode: options.mode ?? existing?.default_mode ?? D.default_mode,
+    max_review_rounds: Number(options.maxReviewRounds ?? existing?.max_review_rounds ?? D.max_review_rounds),
     strictness: options.strictness ?? existing?.strictness ?? detectStrictness(rootDir),
-    security_review: parseSecurityOption(options.securityReview) ?? existing?.security_review ?? 'auto',
-    ticket_verification: options.ticketVerification ?? existing?.ticket_verification ?? 'full',
-    baseline: options.baseline ?? existing?.baseline ?? 'check',
+    security_review: parseSecurityOption(options.securityReview) ?? existing?.security_review ?? D.security_review,
+    ticket_verification: options.ticketVerification ?? existing?.ticket_verification ?? D.ticket_verification,
+    baseline: options.baseline ?? existing?.baseline ?? D.baseline,
     components,
     updated_at: new Date().toISOString(),
   };
 
-  fs.writeFileSync(configPath, JSON.stringify(config, null, 2) + '\n', 'utf8');
+  fs.writeFileSync(configPathOf(rootDir), JSON.stringify(config, null, 2) + '\n', 'utf8');
   return config;
 }
 
@@ -289,11 +255,7 @@ export function setupFactory(rootDir, options = {}) {
  * Load .factory/config.json (normalised to v2) or initialize it if missing.
  */
 export function loadConfig(rootDir) {
-  const configPath = path.join(rootDir, '.factory', 'config.json');
-  if (!fs.existsSync(configPath)) {
-    return setupFactory(rootDir, {});
-  }
-  return normalizeConfig(JSON.parse(fs.readFileSync(configPath, 'utf8')));
+  return readConfig(rootDir) ?? setupFactory(rootDir, {});
 }
 
 /** Whether this run gets the third (security) review axis. */
@@ -303,13 +265,8 @@ function resolveSecurityReview(config) {
   return (config.components || []).some((c) => c.project_type === 'backend');
 }
 
-/** A run's tickets, knowing the repo's Component names (for each ticket's Component fallback). */
-function ticketsOf(runDir, config) {
-  return openTickets(runDir, { components: (config?.components || []).map((c) => c.name) });
-}
-
 /** Absolute paths of the packs an agent must read for the given components. */
-export function packPathsFor(config, componentNames, rootDir = process.cwd()) {
+function packPathsFor(config, componentNames, rootDir = process.cwd()) {
   const components = selectComponents(config, componentNames);
   const rel = ['references/precedence.md'];
   for (const c of components) for (const p of c.packs || []) if (!rel.includes(p)) rel.push(p);
@@ -334,6 +291,16 @@ function cliCommand(rootDir = process.cwd(), scriptName = 'factory-state.mjs') {
 }
 const promptFile = (agent) => toPosix(path.join(SKILL_DIR, 'agents', `${agent}.md`));
 
+/** Directories under .factory/runs/ that hold a state.json. */
+function runDirs(rootDir) {
+  const runsRoot = path.join(rootDir, '.factory', 'runs');
+  if (!fs.existsSync(runsRoot)) return [];
+  return fs
+    .readdirSync(runsRoot, { withFileTypes: true })
+    .filter((d) => d.isDirectory() && fs.existsSync(path.join(runsRoot, d.name, 'state.json')))
+    .map((d) => path.join(runsRoot, d.name));
+}
+
 /**
  * Resolve a runId ("latest" or explicit slug/id) to its directory and state.json.
  */
@@ -344,19 +311,17 @@ export function resolveRunDir(rootDir, runId) {
   }
 
   if (!runId || runId === 'latest') {
-    const entries = fs
-      .readdirSync(runsRoot, { withFileTypes: true })
-      .filter((d) => d.isDirectory() && fs.existsSync(path.join(runsRoot, d.name, 'state.json')))
-      .map((d) => {
-        const st = JSON.parse(fs.readFileSync(path.join(runsRoot, d.name, 'state.json'), 'utf8'));
-        return { name: d.name, updated: st.updated_at || st.created_at || '' };
+    const entries = runDirs(rootDir)
+      .map((dir) => {
+        const st = readState(dir);
+        return { dir, updated: st.updated_at || st.created_at || '' };
       })
       .sort((a, b) => b.updated.localeCompare(a.updated));
 
     if (entries.length === 0) {
       throw new Error(`No factory runs found in ${runsRoot}.`);
     }
-    return path.join(runsRoot, entries[0].name);
+    return entries[0].dir;
   }
 
   const exactPath = path.join(runsRoot, runId);
@@ -397,7 +362,7 @@ function baselineLine(state) {
   return `- **Baseline**: already failing before this run (gated on changed files only, or not gated): ${baseline.failing.map((f) => `\`${f}\``).join(', ')}\n`;
 }
 
-export function renderProgressMarkdown(state, frontier, nextAction) {
+function renderProgressMarkdown(state, frontier, nextAction) {
   const stageOrder = pipeline.PIPELINE.map((s) => s.name);
   const currentIdx = stageOrder.indexOf(state.stage);
   const artifactLines = pipeline.PIPELINE.filter((s) => s.artifact)
@@ -475,11 +440,10 @@ ${decisionsLines}
  * Build the full run view (state + live ticket frontier + next action) without touching disk.
  */
 function buildRunView(runDir, state) {
-  const configPath = path.resolve(runDir, '..', '..', 'config.json');
-  const config = fs.existsSync(configPath)
-    ? normalizeConfig(JSON.parse(fs.readFileSync(configPath, 'utf8')))
-    : null;
-  const frontier = ticketsOf(runDir, config).frontier();
+  const rootDir = path.resolve(runDir, '..', '..', '..'); // <root>/.factory/runs/<id>
+  const config = readConfig(rootDir);
+  const tickets = pipeline.ticketsFor(runDir, config);
+  const frontier = tickets.frontier();
   const cleanState = { ...state };
   delete cleanState._runDir;
 
@@ -491,8 +455,7 @@ function buildRunView(runDir, state) {
     blocked: frontier.blocked.map((t) => t.id),
   };
 
-  const rootDir = path.resolve(runDir, '..', '..', '..');
-  const nextAction = pipeline.nextAction({ runDir, state: cleanState, config }, dispatchFor(rootDir, config));
+  const nextAction = pipeline.nextAction({ runDir, state: cleanState, config, tickets }, dispatchFor(rootDir, config));
   return { ...cleanState, frontier, next_action: nextAction };
 }
 
@@ -525,14 +488,24 @@ function readState(runDir) {
   return JSON.parse(fs.readFileSync(path.join(runDir, 'state.json'), 'utf8'));
 }
 
+function pushDecision(state, text) {
+  state.decisions = state.decisions || [];
+  state.decisions.push({ at: new Date().toISOString(), stage: state.stage, text });
+}
+
 /**
- * Refuse to start a run on top of uncommitted work: slice commits would sweep it into the PR.
- * Changes under .factory/ are ignored because the factory itself writes there.
+ * Uncommitted changes outside .factory/ (which the factory itself writes), as an indented list of
+ * up to 10 porcelain lines, or null when the tree is clean.
  */
-function assertCleanWorkingTree(rootDir) {
+function dirtyFiles(rootDir) {
   const dirty = git(rootDir, ['status', '--porcelain', '--', '.', ':(exclude).factory']);
-  if (dirty) {
-    const files = dirty.split(/\r?\n/).slice(0, 10).join('\n  ');
+  return dirty ? dirty.split(/\r?\n/).slice(0, 10).join('\n  ') : null;
+}
+
+/** Refuse to start a run on top of uncommitted work: slice commits would sweep it into the PR. */
+function assertCleanWorkingTree(rootDir) {
+  const files = dirtyFiles(rootDir);
+  if (files) {
     throw new Error(
       `Working tree has uncommitted changes; commit or stash them before starting a factory run ` +
         `(or pass --allow-dirty to accept them into the run):\n  ${files}`
@@ -692,7 +665,6 @@ ${options.prompt || title}
       },
     ],
     created_at: new Date().toISOString(),
-    updated_at: new Date().toISOString(),
   };
 
   return saveRunState(runDir, initialState);
@@ -712,14 +684,8 @@ export function getRunStatus(rootDir, runId = 'latest') {
  * List all runs in .factory/runs/.
  */
 export function listRuns(rootDir) {
-  const runsRoot = path.join(rootDir, '.factory', 'runs');
-  if (!fs.existsSync(runsRoot)) return [];
-
-  return fs
-    .readdirSync(runsRoot, { withFileTypes: true })
-    .filter((d) => d.isDirectory() && fs.existsSync(path.join(runsRoot, d.name, 'state.json')))
-    .map((d) => {
-      const runDir = path.join(runsRoot, d.name);
+  return runDirs(rootDir)
+    .map((runDir) => {
       const st = buildRunView(runDir, readState(runDir));
       return {
         run_id: st.run_id,
@@ -741,8 +707,8 @@ export function listRuns(rootDir) {
  */
 export function claimTicket(rootDir, runId, ticketId) {
   const runDir = resolveRunDir(rootDir, runId);
-  const state = JSON.parse(fs.readFileSync(path.join(runDir, 'state.json'), 'utf8'));
-  const ticket = openTickets(runDir).claim(ticketId);
+  const state = readState(runDir);
+  const ticket = pipeline.ticketsFor(runDir, readConfig(rootDir)).claim(ticketId);
 
   state.history.push({
     at: new Date().toISOString(),
@@ -763,11 +729,11 @@ function isAncestor(rootDir, ancestor, descendant) {
  * run's branch, and (unless the ticket opts out) the slice's commits touched at least one test file.
  */
 function assertSliceCommitted(rootDir, state, ticket, commitRef) {
-  const dirty = git(rootDir, ['status', '--porcelain', '--', '.', ':(exclude).factory']);
+  const dirty = dirtyFiles(rootDir);
   if (dirty) {
     throw new Error(
       `Cannot complete ticket '${ticket.id}': the working tree has uncommitted changes. ` +
-        `slice-builder must commit the slice before completion:\n  ${dirty.split(/\r?\n/).slice(0, 10).join('\n  ')}`
+        `slice-builder must commit the slice before completion:\n  ${dirty}`
     );
   }
 
@@ -787,11 +753,15 @@ function assertSliceCommitted(rootDir, state, ticket, commitRef) {
   }
 
   if (ticket.test_change_required && baseFull) {
-    const previous = [...(state.history || [])]
-      .reverse()
-      .filter((h) => h.event === 'COMPLETE_TICKET' && h.commit)
-      .map((h) => git(rootDir, ['rev-parse', '--verify', '--quiet', `${h.commit}^{commit}`]))
-      .find((sha) => sha && sha !== commitFull && isAncestor(rootDir, sha, commitFull));
+    // The latest earlier slice commit this one builds on; stop at the first hit (one git call each).
+    let previous = null;
+    const history = state.history || [];
+    for (let i = history.length - 1; i >= 0 && !previous; i--) {
+      const h = history[i];
+      if (h.event !== 'COMPLETE_TICKET' || !h.commit) continue;
+      const sha = git(rootDir, ['rev-parse', '--verify', '--quiet', `${h.commit}^{commit}`]);
+      if (sha && sha !== commitFull && isAncestor(rootDir, sha, commitFull)) previous = sha;
+    }
     const from = previous || baseFull;
     const files = (git(rootDir, ['diff', '--name-only', '--relative', `${from}..${commitFull}`]) || '')
       .split(/\r?\n/)
@@ -823,7 +793,7 @@ export function completeTicket(rootDir, runId, ticketId, options = {}) {
   const runDir = resolveRunDir(rootDir, runId);
   const state = readState(runDir);
   const config = loadConfig(rootDir);
-  const tickets = ticketsOf(runDir, config);
+  const tickets = pipeline.ticketsFor(runDir, config);
   // Ticket-only rules first (claimed, every criterion ticked); markDone re-checks them.
   const ticket = tickets.assertCompletable(ticketId);
   const { components } = ticket;
@@ -897,8 +867,7 @@ export function verifyRun(rootDir, runId = 'latest', options = {}) {
  */
 export function advanceStage(rootDir, runId = 'latest') {
   const runDir = resolveRunDir(rootDir, runId);
-  const state = JSON.parse(fs.readFileSync(path.join(runDir, 'state.json'), 'utf8'));
-  return saveRunState(runDir, pipeline.advance({ runDir, state, config: loadConfig(rootDir) }));
+  return saveRunState(runDir, pipeline.advance({ runDir, state: readState(runDir), config: loadConfig(rootDir) }));
 }
 
 /**
@@ -907,15 +876,9 @@ export function advanceStage(rootDir, runId = 'latest') {
  */
 export function approveRun(rootDir, runId = 'latest', note = 'Approved by user') {
   const runDir = resolveRunDir(rootDir, runId);
-  const { state, advance } = pipeline.approve(JSON.parse(fs.readFileSync(path.join(runDir, 'state.json'), 'utf8')));
+  const { state, advance } = pipeline.approve(readState(runDir));
 
-  state.decisions = state.decisions || [];
-  state.decisions.push({
-    at: new Date().toISOString(),
-    stage: state.stage,
-    text: note,
-  });
-
+  pushDecision(state, note);
   state.history.push({
     at: new Date().toISOString(),
     event: 'HUMAN_APPROVED',
@@ -923,10 +886,15 @@ export function approveRun(rootDir, runId = 'latest', note = 'Approved by user')
     note,
   });
 
-  saveRunState(runDir, state);
-
-  if (advance) return advanceStage(rootDir, state.run_id);
-  return getRunStatus(rootDir, state.run_id);
+  if (!advance) return saveRunState(runDir, state);
+  let advanced;
+  try {
+    advanced = pipeline.advance({ runDir, state, config: loadConfig(rootDir) });
+  } catch (err) {
+    saveRunState(runDir, state); // the approval stands even when the gate still fails
+    throw err;
+  }
+  return saveRunState(runDir, advanced);
 }
 
 /**
@@ -934,13 +902,8 @@ export function approveRun(rootDir, runId = 'latest', note = 'Approved by user')
  */
 export function recordDecision(rootDir, runId, decisionText) {
   const runDir = resolveRunDir(rootDir, runId);
-  const state = JSON.parse(fs.readFileSync(path.join(runDir, 'state.json'), 'utf8'));
-  state.decisions = state.decisions || [];
-  state.decisions.push({
-    at: new Date().toISOString(),
-    stage: state.stage,
-    text: decisionText,
-  });
+  const state = readState(runDir);
+  pushDecision(state, decisionText);
   return saveRunState(runDir, state);
 }
 
@@ -1048,8 +1011,7 @@ function runCli() {
       case 'status': {
         const target = positional[1];
         if (!target) {
-          const runs = listRuns(rootDir);
-          if (runs.length === 0) {
+          if (runDirs(rootDir).length === 0) {
             console.log(JSON.stringify({ runs: [], message: 'No factory runs found.' }, null, 2));
           } else {
             console.log(JSON.stringify(getRunStatus(rootDir, 'latest'), null, 2));

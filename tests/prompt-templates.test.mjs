@@ -4,14 +4,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 
 import { openTickets } from '../.agents/skills/factory/scripts/lib/tickets.mjs';
 import { advanceStage, initRun, resolveRunDir } from '../.agents/skills/factory/scripts/factory-state.mjs';
+import { PASS, tmpDir } from './support.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const PASS = 'node -e "process.exit(0)"';
 
 /** The fenced ```markdown block in a prompt whose first line starts with `firstLine`, dedented. */
 function promptTemplate(agent, firstLine) {
@@ -40,8 +39,7 @@ function fill(template, samples) {
 }
 
 test("spec-architect's ticket template parses into every ticket field, including its Blocked by example", (t) => {
-  const runDir = fs.mkdtempSync(path.join(os.tmpdir(), 'prompt-ticket-'));
-  t.after(() => fs.rmSync(runDir, { recursive: true, force: true }));
+  const runDir = tmpDir(t, 'prompt-ticket-');
   const tickets = openTickets(runDir, { components: ['backend', 'frontend'] });
   for (const id of ['01', '02']) tickets.add({ slug: id, title: id, whatToBuild: 'x', seam: 'x', components: ['backend'], criteria: ['x'] });
 
@@ -65,8 +63,7 @@ test("spec-architect's ticket template parses into every ticket field, including
 });
 
 test("triage-investigator's brief template carries the quick lane into a ticket with its Seam, Component and criteria", (t) => {
-  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'prompt-brief-'));
-  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  const repo = tmpDir(t, 'prompt-brief-');
   const component = (name) => ({ name, path: name, language: 'javascript', project_type: 'library', commands: { test: PASS } });
   fs.mkdirSync(path.join(repo, '.factory'));
   fs.writeFileSync(

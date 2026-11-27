@@ -8,8 +8,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import os from 'node:os';
-import { execFileSync } from 'node:child_process';
 
 import {
   setupFactory,
@@ -21,32 +19,11 @@ import {
   advanceStage,
   resolveRunDir,
 } from '../.agents/skills/factory/scripts/factory-state.mjs';
-import { driveToImplement, ticket, tickCriteria } from './support.mjs';
+import { PASS as PASS_CMD, driveToImplement, git, makeGitRepo, ticket, tickCriteria, tmpDir } from './support.mjs';
 
-const PASS_CMD = 'node -e "process.exit(0)"';
 const FAIL_CMD = 'node -e "console.error(\'1 failing: discount cap\'); process.exit(1)"';
 
-function makeRepo(t) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'factory-fix-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  return dir;
-}
-
-function git(cwd, ...args) {
-  return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
-}
-
-function makeGitRepo(t, branch = 'master') {
-  const dir = makeRepo(t);
-  git(dir, 'init', '-q', '-b', branch);
-  git(dir, 'config', 'user.email', 'factory@example.com');
-  git(dir, 'config', 'user.name', 'Factory Test');
-  git(dir, 'config', 'commit.gpgsign', 'false');
-  fs.writeFileSync(path.join(dir, 'README.md'), '# app\n');
-  git(dir, 'add', '-A');
-  git(dir, 'commit', '-q', '-m', 'initial');
-  return dir;
-}
+const makeRepo = (t) => tmpDir(t, 'factory-fix-');
 
 function sleep(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
@@ -178,7 +155,7 @@ test('Fix 2b: status still refreshes PROGRESS.md after an agent edits tickets', 
 // ---------------------------------------------------------------------------
 
 test('Fix 3a: init in a git repo on the base branch creates and switches to factory/<slug>', (t) => {
-  const repo = makeGitRepo(t, 'master');
+  const repo = makeGitRepo(t);
   setupFactory(repo, {});
   const baseSha = git(repo, 'rev-parse', '--short', 'HEAD');
 
@@ -190,7 +167,7 @@ test('Fix 3a: init in a git repo on the base branch creates and switches to fact
 });
 
 test('Fix 3b: init refuses a dirty working tree (but ignores .factory/ itself)', (t) => {
-  const repo = makeGitRepo(t, 'master');
+  const repo = makeGitRepo(t);
   setupFactory(repo, {}); // writes untracked .factory/config.json — must not count as dirty
   fs.writeFileSync(path.join(repo, 'README.md'), '# edited\n');
 
@@ -203,7 +180,7 @@ test('Fix 3b: init refuses a dirty working tree (but ignores .factory/ itself)',
 });
 
 test('Fix 3c: init refuses when the factory branch already exists, and honours --branch', (t) => {
-  const repo = makeGitRepo(t, 'master');
+  const repo = makeGitRepo(t);
   setupFactory(repo, {});
   git(repo, 'branch', 'factory/taken');
 
@@ -215,7 +192,7 @@ test('Fix 3c: init refuses when the factory branch already exists, and honours -
 });
 
 test('Fix 3d: --use-current-branch stays on a feature branch but never on the base branch', (t) => {
-  const repo = makeGitRepo(t, 'master');
+  const repo = makeGitRepo(t);
   setupFactory(repo, {});
   assert.throws(() => initRun(repo, { slug: 'x', useCurrentBranch: true }), /base branch/i);
 
@@ -229,19 +206,19 @@ test('Fix 3d: --use-current-branch stays on a feature branch but never on the ba
 // ---------------------------------------------------------------------------
 
 test('Fix 4a: base branch falls back to local master when there is no remote', (t) => {
-  const repo = makeGitRepo(t, 'master');
+  const repo = makeGitRepo(t);
   assert.equal(setupFactory(repo, {}).base_branch, 'master');
 });
 
 test('Fix 4b: a stale base_branch in config that does not exist is re-detected', (t) => {
-  const repo = makeGitRepo(t, 'master');
+  const repo = makeGitRepo(t);
   fs.mkdirSync(path.join(repo, '.factory'), { recursive: true });
   fs.writeFileSync(path.join(repo, '.factory', 'config.json'), JSON.stringify({ base_branch: 'main' }));
   assert.equal(setupFactory(repo, {}).base_branch, 'master');
 });
 
 test('Fix 4c: an explicit --base-branch always wins, and non-git dirs default to main', (t) => {
-  const repo = makeGitRepo(t, 'master');
+  const repo = makeGitRepo(t);
   assert.equal(setupFactory(repo, { baseBranch: 'develop' }).base_branch, 'develop');
   const plain = makeRepo(t);
   assert.equal(setupFactory(plain, {}).base_branch, 'main');

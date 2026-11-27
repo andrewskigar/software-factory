@@ -4,7 +4,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import os from 'node:os';
 import { execFileSync } from 'node:child_process';
 
 import {
@@ -13,17 +12,9 @@ import {
   normalizeCommandForPlatform,
 } from '../.agents/skills/factory/scripts/factory-state.mjs';
 
-function tmp(t) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'factory-detect-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  return dir;
-}
+import { tmpDir, write } from './support.mjs';
 
-function write(root, rel, content) {
-  const file = path.join(root, rel);
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, typeof content === 'string' ? content : JSON.stringify(content, null, 2));
-}
+const tmp = (t) => tmpDir(t, 'factory-detect-');
 
 const byName = (components) => Object.fromEntries(components.map((c) => [c.name, c]));
 

@@ -4,7 +4,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import os from 'node:os';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 
@@ -13,6 +12,7 @@ import { installFactory, parseHarnesses } from '../scripts/install-factory.mjs';
 import { evaluate, normalizeToolCall } from '../.agents/skills/factory/scripts/factory-guard.mjs';
 import { parseArgs, runJobs } from '../.agents/skills/factory/scripts/pi-subagent.mjs';
 import { ANTIGRAVITY_TOOLS, PI_TOOLS, parseFrontmatter } from '../.agents/skills/factory/scripts/lib/harness.mjs';
+import { tmpDir } from './support.mjs';
 
 const SOURCE_ROOT = path.resolve(import.meta.dirname, '..');
 const GUARD = path.join(SOURCE_ROOT, '.agents', 'skills', 'factory', 'scripts', 'factory-guard.mjs');
@@ -26,11 +26,7 @@ const DOCUMENTED_ANTIGRAVITY = new Set([
 const DOCUMENTED_PI = new Set(['read', 'bash', 'edit', 'write', 'grep', 'find', 'ls']);
 const ANTIGRAVITY_FIELDS = new Set(['name', 'description', 'tools', 'mainAgent', 'subagent', 'model', 'commandExecutionPolicy', 'mcpServers', 'skills', 'plugins']);
 
-function tmp(t, prefix = 'factory-harness-') {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  return dir;
-}
+const tmp = (t, prefix = 'factory-harness-') => tmpDir(t, prefix);
 
 function makeProject(t) {
   const dir = tmp(t);

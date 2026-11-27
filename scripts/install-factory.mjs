@@ -7,10 +7,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setupFactory } from '../.agents/skills/factory/scripts/factory-state.mjs';
-import { antigravityHooks, piGuardExtension } from '../.agents/skills/factory/scripts/lib/harness.mjs';
+import { antigravityHooks, claudeGuardHook, piGuardExtension } from '../.agents/skills/factory/scripts/lib/harness.mjs';
 
 const SOURCE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const GUARD_MATCHER = 'Bash|Write|Edit|MultiEdit|NotebookEdit';
 const GIT_ALLOW = ['status', 'diff', 'log', 'show', 'rev-parse', 'add', 'commit', 'branch', 'merge-base'].map(
   (sub) => `Bash(git ${sub} *)`
 );
@@ -109,18 +108,23 @@ export function mergeClaudeSettings(settings, { allow = [], guardCommand }) {
     const preToolUse = [...(merged.hooks.PreToolUse || [])];
     const present = preToolUse.some((entry) => (entry.hooks || []).some((h) => String(h.command || '').includes('factory-guard.mjs')));
     if (!present) {
-      preToolUse.push({ matcher: GUARD_MATCHER, hooks: [{ type: 'command', command: guardCommand }] });
+      preToolUse.push(claudeGuardHook(guardCommand));
     }
     merged.hooks.PreToolUse = preToolUse;
   }
   return merged;
 }
 
-function planSettings(filePath, patch) {
+/** Plan merging into a JSON file; `merge` returns the new object and must keep everything it doesn't own. */
+function planJson(filePath, merge) {
   const before = readJsonFile(filePath);
-  const after = mergeClaudeSettings(before, patch);
-  const changed = JSON.stringify(before) !== JSON.stringify(after);
-  return { action: changed ? (fs.existsSync(filePath) ? 'update' : 'create') : 'unchanged', to: filePath, json: after };
+  const after = merge(before);
+  if (JSON.stringify(before) === JSON.stringify(after)) return { action: 'unchanged', to: filePath };
+  return { action: fs.existsSync(filePath) ? 'update' : 'create', to: filePath, text: JSON.stringify(after, null, 2) + '\n' };
+}
+
+function planSettings(filePath, patch) {
+  return planJson(filePath, (before) => mergeClaudeSettings(before, patch));
 }
 
 function planGitignore(repoRoot, trackRuns) {
@@ -140,10 +144,7 @@ function planText(to, text) {
 
 /** Plan merging the factory guard into an Antigravity hooks.json without touching other hooks. */
 function planAntigravityHooks(filePath, guardCommand) {
-  const before = readJsonFile(filePath);
-  const after = { ...before, ...antigravityHooks(guardCommand) };
-  const changed = JSON.stringify(before) !== JSON.stringify(after);
-  return { action: changed ? (fs.existsSync(filePath) ? 'update' : 'create') : 'unchanged', to: filePath, json: after };
+  return planJson(filePath, (before) => ({ ...before, ...antigravityHooks(guardCommand) }));
 }
 
 export const HARNESSES = ['claude', 'antigravity', 'pi'];
@@ -195,17 +196,13 @@ export function installFactory(options = {}) {
   };
 
   // Where each harness reads skills, agents, prompts and hooks.
-  const claudeRoot = isGlobal ? options.claudeGlobalDir || path.join(home, '.claude') : path.join(repoRoot, '.claude');
-  const agyRoot = isGlobal
-    ? options.globalDir
-      ? path.resolve(options.globalDir, '..')
-      : path.join(home, '.gemini', 'config')
-    : path.join(repoRoot, '.agents');
+  const claudeRoot = isGlobal ? path.join(home, '.claude') : path.join(repoRoot, '.claude');
+  const agyRoot = isGlobal ? path.join(home, '.gemini', 'config') : path.join(repoRoot, '.agents');
   const piRoot = isGlobal ? path.join(home, '.pi', 'agent') : path.join(repoRoot, '.pi');
 
   if (harnesses.has('antigravity')) {
     result.installedSkillPath = path.join(agyRoot, 'skills', 'factory');
-    result.installedAntigravityAgentsPath = options.antigravityAgentsDir || path.join(agyRoot, 'agents');
+    result.installedAntigravityAgentsPath = path.join(agyRoot, 'agents');
     addSkill(result.installedSkillPath);
     steps.push(...planTree(src.agyAgents, result.installedAntigravityAgentsPath));
   }
@@ -285,17 +282,7 @@ export function installFactory(options = {}) {
     extra.push(planAntigravityHooks(path.join(agyRoot, 'hooks.json'), guard));
   }
 
-  if (!dryRun) {
-    for (const step of extra) {
-      if (step.action === 'unchanged') continue;
-      if (step.action === 'update' && fs.existsSync(step.to)) {
-        step.backup = `${step.to}.bak-${stamp}`;
-        fs.copyFileSync(step.to, step.backup);
-      }
-      fs.mkdirSync(path.dirname(step.to), { recursive: true });
-      fs.writeFileSync(step.to, step.json ? JSON.stringify(step.json, null, 2) + '\n' : step.text, 'utf8');
-    }
-  }
+  if (!dryRun) applySteps(extra, stamp);
 
   const all = [...steps, ...extra];
   result.config = config;
