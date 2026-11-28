@@ -8,8 +8,8 @@ import { fileURLToPath } from 'node:url';
 
 import { openTickets } from '../.agents/skills/factory/scripts/lib/tickets.mjs';
 import { readBrief, readReviewReport } from '../.agents/skills/factory/scripts/lib/artifacts.mjs';
-import { advanceStage, initRun, resolveRunDir } from '../.agents/skills/factory/scripts/factory-state.mjs';
-import { PASS, tmpDir } from './support.mjs';
+import { advanceStage, initRun } from '../.agents/skills/factory/scripts/factory-state.mjs';
+import { PASS, makeGitRepo, runDirOf, tmpDir } from './support.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -73,7 +73,7 @@ test("triage-investigator's brief template carries the quick lane into a ticket 
   );
 
   const run = initRun(repo, { slug: 'quick', prompt: 'fix rounding', mode: 'afk', lane: 'quick' });
-  const runDir = resolveRunDir(repo, run.run_id);
+  const runDir = runDirOf(repo, run.run_id);
   fs.writeFileSync(
     path.join(runDir, '01-brief.md'),
     fill(promptTemplate('triage-investigator', '# Agent Brief'), {
@@ -167,4 +167,29 @@ test("triage-investigator's brief template reads back as a complete brief", () =
     criteria: ['rounds 2.345 to 2.34'],
     missing: [],
   });
+});
+
+// Fields the agent prompts tell sub-agents to read straight from a run's state.json.
+const STATE_FIELDS_PROMPTS_READ = ['base_sha', 'strictness', 'mode', 'lane', 'baseline.failing'];
+
+test('every state.json field a prompt reads exists in a freshly created run', (t) => {
+  const prompts = fs
+    .readdirSync(path.join(ROOT, 'src', 'agents'))
+    .map((f) => fs.readFileSync(path.join(ROOT, 'src', 'agents', f), 'utf8'))
+    .join('\n');
+  const repo = makeGitRepo(t, { files: { '.gitignore': '.factory/\n' } });
+  fs.mkdirSync(path.join(repo, '.factory'));
+  fs.writeFileSync(
+    path.join(repo, '.factory', 'config.json'),
+    JSON.stringify({ version: 2, base_branch: 'master', tracker: 'local', components: [{ name: 'app', path: '.', language: 'javascript', project_type: 'library', commands: { test: PASS } }] })
+  );
+
+  const run = initRun(repo, { slug: 'contract', prompt: 'p', mode: 'afk' });
+  const saved = JSON.parse(fs.readFileSync(path.join(runDirOf(repo, run.run_id), 'state.json'), 'utf8'));
+
+  for (const field of STATE_FIELDS_PROMPTS_READ) {
+    assert.match(prompts, new RegExp('`' + field.replace('.', '\\.') + '[`:]'), `a prompt still reads '${field}'`);
+    const value = field.split('.').reduce((obj, key) => obj?.[key], saved);
+    assert.notEqual(value, undefined, `state.json has '${field}'`);
+  }
 });

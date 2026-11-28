@@ -5,7 +5,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { advanceStage, initRun, resolveRunDir } from '../.agents/skills/factory/scripts/factory-state.mjs';
+import { advanceStage, initRun } from '../.agents/skills/factory/scripts/factory-state.mjs';
+import { openRun } from '../.agents/skills/factory/scripts/lib/run.mjs';
+
+/** The folder of a run (by id, slug or `latest`). */
+export const runDirOf = (repo, runId) => openRun(repo, runId).dir;
 
 /** A verification command that always passes. */
 export const PASS = 'node -e "process.exit(0)"';
@@ -66,7 +70,7 @@ export function tickCriteria(runDir, file) {
 /** Drive a fresh AFK run through TRIAGE and SPEC to IMPLEMENT with the given { file: markdown } tickets. */
 export function driveToImplement(repo, tickets, initOptions = {}) {
   const run = initRun(repo, { slug: 'gate', prompt: 'p', mode: 'afk', ...initOptions });
-  const runDir = resolveRunDir(repo, run.run_id);
+  const runDir = runDirOf(repo, run.run_id);
   fs.writeFileSync(path.join(runDir, '01-brief.md'), BRIEF);
   advanceStage(repo, run.run_id);
   fs.writeFileSync(path.join(runDir, '02-spec.md'), SPEC);

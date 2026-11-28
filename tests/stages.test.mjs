@@ -61,22 +61,20 @@ test('TRIAGE dispatches triage-investigator until the brief exists, then asks to
 
 test('the TRIAGE gate moves a ready brief to SPEC, pauses on needs-info, closes on wontfix', (t) => {
   const ready = advance(runAt(t, {}, { '01-brief.md': BRIEF() }));
-  assert.equal(ready.stage, 'SPEC');
-  assert.equal(ready.status, 'ACTIVE');
-  assert.deepEqual(
-    (({ event, from, to }) => ({ event, from, to }))(ready.history.at(-1)),
-    { event: 'ADVANCE', from: 'TRIAGE', to: 'SPEC' }
-  );
+  assert.equal(ready.state.stage, 'SPEC');
+  assert.equal(ready.state.status, 'ACTIVE');
+  assert.deepEqual({ event: ready.event, ...ready.detail }, { event: 'ADVANCE', from: 'TRIAGE', to: 'SPEC' });
 
   const waiting = advance(runAt(t, {}, { '01-brief.md': BRIEF('needs-info') }));
-  assert.equal(waiting.stage, 'TRIAGE');
-  assert.equal(waiting.status, 'WAITING_FOR_HUMAN');
-  assert.match(waiting.waiting_reason, /needs-info/);
+  assert.equal(waiting.state.stage, 'TRIAGE');
+  assert.equal(waiting.state.status, 'WAITING_FOR_HUMAN');
+  assert.match(waiting.state.waiting_reason, /needs-info/);
+  assert.equal(waiting.event, 'GATE_PAUSED_NEEDS_INFO');
 
   const closed = advance(runAt(t, {}, { '01-brief.md': BRIEF('wontfix') }));
-  assert.equal(closed.stage, 'DONE');
-  assert.equal(closed.status, 'COMPLETED');
-  assert.equal(closed.history.at(-1).event, 'CLOSED_WONTFIX');
+  assert.equal(closed.state.stage, 'DONE');
+  assert.equal(closed.state.status, 'COMPLETED');
+  assert.equal(closed.event, 'CLOSED_WONTFIX');
 });
 
 test('the TRIAGE gate refuses a missing brief or one without desired behavior and criteria', (t) => {
@@ -99,12 +97,12 @@ test('the quick lane goes from TRIAGE straight to IMPLEMENT with one ticket buil
   const run = runAt(t, { lane: 'quick' }, { '01-brief.md': BRIEF() });
   const next = advance(run);
 
-  assert.equal(next.stage, 'IMPLEMENT');
-  assert.equal(next.history.at(-1).event, 'ADVANCE_QUICK_LANE');
+  assert.equal(next.state.stage, 'IMPLEMENT');
+  assert.equal(next.event, 'ADVANCE_QUICK_LANE');
   assert.ok(fs.existsSync(path.join(run.runDir, '02-spec.md')));
   const [ticket] = fs.readdirSync(path.join(run.runDir, 'tickets'));
   assert.equal(ticket, '01-round-discounts-half-even.md');
-  assert.equal(next.history.at(-1).ticket, ticket);
+  assert.equal(next.detail.ticket, ticket);
 });
 
 test('the quick lane refuses a brief that does not name its Seam, or its Component when there are several', (t) => {
@@ -119,11 +117,11 @@ test('the quick lane refuses a brief that does not name its Seam, or its Compone
   );
 });
 
-test('advance returns a new state and leaves the given one untouched', (t) => {
+test('advance returns the next state with its event, records no history, and leaves the given state untouched', (t) => {
   const run = runAt(t, {}, { '01-brief.md': BRIEF() });
-  advance(run);
+  const { state } = advance(run);
+  assert.deepEqual(state.history, []);
   assert.equal(run.state.stage, 'TRIAGE');
-  assert.deepEqual(run.state.history, []);
 });
 
 const TICKET = (id, extra = '') => `# ${id}: Slice ${id}\n**Seam:** \`fn\`\n${extra}**Status:** ready-for-agent\n- [ ] works\n`;
@@ -156,7 +154,7 @@ test('the SPEC gate needs documented seams, at least one ticket, and no ticket p
     /Stage Gate Failed \(SPEC -> IMPLEMENT\): ticket '01' .* unknown ticket id\(s\): 07/
   );
   const next = advance(runAt(t, { stage: 'SPEC' }, { '02-spec.md': SPEC_MD, 'tickets/01-a.md': TICKET('01') }));
-  assert.equal(next.stage, 'IMPLEMENT');
+  assert.equal(next.state.stage, 'IMPLEMENT');
 });
 
 test('in interactive mode SPEC waits for approval once; approving records it and asks to advance', (t) => {
@@ -165,15 +163,15 @@ test('in interactive mode SPEC waits for approval once; approving records it and
     'tickets/01-a.md': TICKET('01'),
   });
   const waiting = advance(run);
-  assert.equal(waiting.stage, 'SPEC');
-  assert.equal(waiting.status, 'WAITING_FOR_HUMAN');
-  assert.equal(waiting.history.at(-1).event, 'WAIT_SPEC_APPROVAL');
+  assert.equal(waiting.state.stage, 'SPEC');
+  assert.equal(waiting.state.status, 'WAITING_FOR_HUMAN');
+  assert.equal(waiting.event, 'WAIT_SPEC_APPROVAL');
 
-  const approved = approve(waiting);
+  const approved = approve(waiting.state);
   assert.equal(approved.advance, true);
   assert.equal(approved.state.status, 'ACTIVE');
   assert.equal(approved.state.waiting_reason, null);
-  assert.equal(advance({ ...run, state: approved.state }).stage, 'IMPLEMENT');
+  assert.equal(advance({ ...run, state: approved.state }).state.stage, 'IMPLEMENT');
 });
 
 test('approving outside an approval Stage clears the wait but does not ask to advance', (t) => {
@@ -223,9 +221,9 @@ test('the IMPLEMENT gate needs every ticket done, then opens the next review rou
   const next = advance(
     runAt(t, { stage: 'IMPLEMENT', review_round: 1 }, { 'tickets/01-a.md': TICKET('01').replace('ready-for-agent', 'done') })
   );
-  assert.equal(next.stage, 'REVIEW');
-  assert.equal(next.review_round, 2);
-  assert.equal(next.history.at(-1).review_round, 2);
+  assert.equal(next.state.stage, 'REVIEW');
+  assert.equal(next.state.review_round, 2);
+  assert.equal(next.detail.review_round, 2);
 });
 
 const REPORT = (verdict, findings = ['None.']) => `# Review\n\n**Verdict:** ${verdict}\n\n## Findings\n${findings.map((f) => `- ${f}`).join('\n')}\n`;
@@ -261,9 +259,9 @@ test('the REVIEW gate needs every report with a verdict, and moves to PR when al
       'reviews/round-1-standards.md': 'Verdict: pass\n',
     })
   );
-  assert.equal(passed.stage, 'PR');
+  assert.equal(passed.state.stage, 'PR');
   assert.deepEqual(
-    (({ event, round, axes }) => ({ event, round, axes }))(passed.history.at(-1)),
+    (({ round, axes }) => ({ event: passed.event, round, axes }))(passed.detail),
     { event: 'REVIEW_PASSED', round: 1, axes: ['standards', 'spec'] }
   );
 });
@@ -276,11 +274,10 @@ test('a failed review round becomes a Remediation Ticket and loops back to IMPLE
   });
   const next = advance(run);
 
-  assert.equal(next.stage, 'IMPLEMENT');
-  const last = next.history.at(-1);
-  assert.equal(last.event, 'REVIEW_FAILED_REMEDIATION_CREATED');
-  assert.deepEqual(last.failed_axes, ['spec']);
-  assert.equal(last.remediation_ticket, '02');
+  assert.equal(next.state.stage, 'IMPLEMENT');
+  assert.equal(next.event, 'REVIEW_FAILED_REMEDIATION_CREATED');
+  assert.deepEqual(next.detail.failed_axes, ['spec']);
+  assert.equal(next.detail.remediation_ticket, '02');
   const fix = fs.readFileSync(path.join(run.runDir, 'tickets', '02-review-round-1-fixes.md'), 'utf8');
   assert.match(fix, /^- \[ \] \[Spec\] cap discount at 50%$/m);
   assert.match(fix, /^- \[ \] \[Spec\] None of the others$/m);
@@ -307,9 +304,10 @@ test('a failed review at the last allowed round blocks the run for a human', (t)
       'reviews/round-2-standards.md': REPORT('PASS'),
     })
   );
-  assert.equal(blocked.stage, 'REVIEW');
-  assert.equal(blocked.status, 'BLOCKED_NEEDS_HUMAN');
-  assert.match(blocked.blocked_reason, /Round 2 \(max_review_rounds=2 reached\)/);
+  assert.equal(blocked.state.stage, 'REVIEW');
+  assert.equal(blocked.state.status, 'BLOCKED_NEEDS_HUMAN');
+  assert.match(blocked.state.blocked_reason, /Round 2 \(max_review_rounds=2 reached\)/);
+  assert.equal(blocked.event, 'REVIEW_MAX_ROUNDS_EXCEEDED');
 });
 
 test('PR dispatches pr-publisher until 05-pr.md exists; its gate then completes the run', (t) => {
@@ -321,9 +319,10 @@ test('PR dispatches pr-publisher until 05-pr.md exists; its gate then completes 
 
   fs.writeFileSync(path.join(run.runDir, '05-pr.md'), '# PR\n');
   const done = advance(run);
-  assert.equal(done.stage, 'DONE');
-  assert.equal(done.status, 'COMPLETED');
-  assert.equal(nextAction({ ...run, state: done }, DISPATCH).action, 'NONE');
+  assert.equal(done.state.stage, 'DONE');
+  assert.equal(done.state.status, 'COMPLETED');
+  assert.equal(nextAction({ ...run, state: done.state }, DISPATCH).action, 'NONE');
+  assert.equal(advance({ ...run, state: done.state }).event, null, 'DONE has no gate, so nothing happens');
 });
 
 test('PIPELINE lists the Stages in order with the artifact each one produces', () => {

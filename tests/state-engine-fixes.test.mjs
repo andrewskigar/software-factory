@@ -17,18 +17,12 @@ import {
   claimTicket,
   completeTicket,
   advanceStage,
-  resolveRunDir,
 } from '../.agents/skills/factory/scripts/factory-state.mjs';
-import { PASS as PASS_CMD, driveToImplement, git, makeGitRepo, ticket, tickCriteria, tmpDir } from './support.mjs';
+import { PASS as PASS_CMD, driveToImplement, git, makeGitRepo, runDirOf, ticket, tickCriteria, tmpDir } from './support.mjs';
 
 const FAIL_CMD = 'node -e "console.error(\'1 failing: discount cap\'); process.exit(1)"';
 
 const makeRepo = (t) => tmpDir(t, 'factory-fix-');
-
-function sleep(ms) {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-}
-
 
 // ---------------------------------------------------------------------------
 // 1. complete-ticket gate
@@ -120,22 +114,20 @@ test('Fix 1g: a passing completion records the verified commands in the ticket a
 // 2. read-only commands do not change "latest"
 // ---------------------------------------------------------------------------
 
-test('Fix 2: status/list/frontier are read-only and never change which run is latest', (t) => {
+// Which run is latest (with a fake clock) is covered in run.test.mjs.
+test('Fix 2: status and list are read-only and never rewrite state.json', (t) => {
   const repo = makeRepo(t);
   setupFactory(repo, {});
   const oldRun = initRun(repo, { slug: 'old-run' });
-  sleep(15);
-  const newRun = initRun(repo, { slug: 'new-run' });
-  sleep(15);
+  initRun(repo, { slug: 'new-run' });
 
-  const oldStatePath = path.join(resolveRunDir(repo, oldRun.run_id), 'state.json');
+  const oldStatePath = path.join(runDirOf(repo, oldRun.run_id), 'state.json');
   const before = fs.readFileSync(oldStatePath, 'utf8');
 
   getRunStatus(repo, oldRun.run_id);
   listRuns(repo);
   getRunStatus(repo, oldRun.run_id);
 
-  assert.equal(path.basename(resolveRunDir(repo, 'latest')), newRun.run_id);
   assert.equal(fs.readFileSync(oldStatePath, 'utf8'), before, 'state.json must not be rewritten by a read');
 });
 
@@ -232,7 +224,7 @@ test('Fix 5a: SPEC gate rejects tickets blocked by unknown ticket IDs', (t) => {
   const repo = makeRepo(t);
   setupFactory(repo, {});
   const run = initRun(repo, { slug: 'dangling', mode: 'afk' });
-  const runDir = resolveRunDir(repo, run.run_id);
+  const runDir = runDirOf(repo, run.run_id);
   fs.writeFileSync(
     path.join(runDir, '01-brief.md'),
     '**Status:** ready-for-agent\n**Desired behavior:** X\n**Acceptance criteria:**\n- [ ] Y\n'
@@ -252,7 +244,7 @@ test('Fix 5b: SPEC gate rejects duplicate ticket IDs', (t) => {
   const repo = makeRepo(t);
   setupFactory(repo, {});
   const run = initRun(repo, { slug: 'dupes', mode: 'afk' });
-  const runDir = resolveRunDir(repo, run.run_id);
+  const runDir = runDirOf(repo, run.run_id);
   fs.writeFileSync(
     path.join(runDir, '01-brief.md'),
     '**Status:** ready-for-agent\n**Desired behavior:** X\n**Acceptance criteria:**\n- [ ] Y\n'

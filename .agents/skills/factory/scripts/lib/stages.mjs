@@ -399,35 +399,38 @@ export function nextAction(run, dispatch) {
   return stage.next(contextOf(run), act);
 }
 
-/** Check the current Stage Gate and return the run's next state (a copy; nothing is saved). */
+/**
+ * Check the current Stage Gate. Returns the run's next state (a copy) with the `event` and `detail`
+ * to record in its Run History; `event` is null when the Stage has no gate. The Run State is not
+ * saved and no history is written here: the caller records the event through the Run module.
+ */
 export function advance(run) {
   const state = structuredClone(run.state);
   const stage = byName.get(state.stage);
-  if (!stage?.gate) return state;
+  if (!stage?.gate) return { state, event: null, detail: {} };
 
   const t = stage.gate(contextOf({ ...run, state }));
-  const at = new Date().toISOString();
   if (t.kind === 'wait') {
     state.status = 'WAITING_FOR_HUMAN';
     state.waiting_reason = t.reason;
-    state.history.push({ at, event: t.event, stage: state.stage });
-  } else if (t.kind === 'block') {
+    return { state, event: t.event, detail: {} };
+  }
+  if (t.kind === 'block') {
     state.status = 'BLOCKED_NEEDS_HUMAN';
     state.blocked_reason = t.reason;
-    state.history.push({ at, event: t.event, ...t.detail });
-  } else if (t.kind === 'close') {
+    return { state, event: t.event, detail: t.detail };
+  }
+  if (t.kind === 'close') {
     state.stage = 'DONE';
     state.status = 'COMPLETED';
-    state.history.push({ at, event: t.event, stage: 'DONE' });
-  } else {
-    const from = state.stage;
-    Object.assign(state, t.patch);
-    state.stage = t.to;
-    state.status = t.to === 'DONE' ? 'COMPLETED' : 'ACTIVE';
-    state.waiting_reason = null;
-    state.history.push({ at, event: t.event, ...t.detail, from, to: t.to });
+    return { state, event: t.event, detail: {} };
   }
-  return state;
+  const from = state.stage;
+  Object.assign(state, t.patch);
+  state.stage = t.to;
+  state.status = t.to === 'DONE' ? 'COMPLETED' : 'ACTIVE';
+  state.waiting_reason = null;
+  return { state, event: t.event, detail: { ...t.detail, from, to: t.to } };
 }
 
 /**

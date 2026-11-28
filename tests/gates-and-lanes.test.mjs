@@ -12,10 +12,9 @@ import {
   claimTicket,
   completeTicket,
   advanceStage,
-  resolveRunDir,
   verifyRun,
 } from '../.agents/skills/factory/scripts/factory-state.mjs';
-import { PASS, SPEC, driveToImplement, git, makeGitRepo, ticket, tickCriteria, write } from './support.mjs';
+import { PASS, SPEC, driveToImplement, git, makeGitRepo, runDirOf, ticket, tickCriteria, write } from './support.mjs';
 
 const FAIL = 'node -e "console.error(\'old lint debt\'); process.exit(1)"';
 
@@ -95,6 +94,26 @@ test('gate: the test-change check only looks at commits since the previous compl
   assert.throws(() => completeTicket(repo, runId, '02'), /is a test file/);
 });
 
+test('gate: the previous slice comes from done tickets, not Run History', (t) => {
+  const repo = makeRepo(t);
+  writeConfig(repo, [component('root', '.', {})]);
+  const { runId, runDir } = driveToImplement(repo, { '01-a.md': ticket('01'), '02-b.md': ticket('02', { blockedBy: '01' }) });
+  claimTicket(repo, runId, '01');
+  tickCriteria(runDir, '01-a.md');
+  commitFiles(repo, { 'tests/a.test.js': 'a\n', 'src/a.js': 'a\n' });
+  completeTicket(repo, runId, '01');
+
+  // Run History is an audit log: losing it must not widen the next slice's diff back to the base.
+  const statePath = path.join(runDir, 'state.json');
+  const state = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+  fs.writeFileSync(statePath, JSON.stringify({ ...state, history: [] }, null, 2));
+
+  claimTicket(repo, runId, '02');
+  tickCriteria(runDir, '02-b.md');
+  const sha = commitFiles(repo, { 'src/b.js': 'b\n' });
+  assert.throws(() => completeTicket(repo, runId, '02'), new RegExp(`changed in [0-9a-f]{7}\\.\\.${sha} is a test file`));
+});
+
 test('components: SPEC gate requires **Component:** in a multi-component repo; the gate runs only that component', (t) => {
   const repo = makeRepo(t);
   writeConfig(repo, [
@@ -106,7 +125,7 @@ test('components: SPEC gate requires **Component:** in a multi-component repo; t
 
   // frontend's tests fail on the base commit; accepting that must not affect a backend-only ticket.
   const run = initRun(repo, { slug: 'multi', prompt: 'p', mode: 'afk', acceptBaseline: true });
-  const runDir = resolveRunDir(repo, run.run_id);
+  const runDir = runDirOf(repo, run.run_id);
   write(runDir, '01-brief.md', BRIEF);
   advanceStage(repo, run.run_id);
   write(runDir, '02-spec.md', SPEC);
@@ -189,7 +208,7 @@ test('quick lane: TRIAGE goes straight to IMPLEMENT with one ticket built from t
   assert.equal(run.lane, 'quick');
   assert.match(getRunStatus(repo, run.run_id).next_action.summary, /Quick lane/);
 
-  const runDir = resolveRunDir(repo, run.run_id);
+  const runDir = runDirOf(repo, run.run_id);
   write(runDir, '01-brief.md', BRIEF);
   const st = advanceStage(repo, run.run_id);
   assert.equal(st.stage, 'IMPLEMENT');

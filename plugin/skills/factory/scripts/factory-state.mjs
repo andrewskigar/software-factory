@@ -14,6 +14,7 @@ import { git, gitOrThrow, isGitRepo } from './lib/git.mjs';
 import { captureBaseline, isTestFile, runVerification, selectComponents } from './lib/verify.mjs';
 import { slugify } from './lib/tickets.mjs';
 import * as pipeline from './lib/stages.mjs';
+import { allRuns, createRun, openRun } from './lib/run.mjs';
 
 // Re-exported for the tests, which drive detection through this entry point.
 export { detectComponents } from './lib/detect.mjs';
@@ -28,15 +29,6 @@ function branchExists(cwd, name) {
     localBranchExists(cwd, name) ||
     git(cwd, ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${name}`]) !== null
   );
-}
-
-/**
- * Write a file via temp-file + rename so a crash mid-write never leaves truncated JSON.
- */
-function writeFileAtomic(filePath, content) {
-  const tmpPath = `${filePath}.${process.pid}.tmp`;
-  fs.writeFileSync(tmpPath, content, 'utf8');
-  fs.renameSync(tmpPath, filePath);
 }
 
 /**
@@ -291,53 +283,6 @@ function cliCommand(rootDir = process.cwd(), scriptName = 'factory-state.mjs') {
 }
 const promptFile = (agent) => toPosix(path.join(SKILL_DIR, 'agents', `${agent}.md`));
 
-/** Directories under .factory/runs/ that hold a state.json. */
-function runDirs(rootDir) {
-  const runsRoot = path.join(rootDir, '.factory', 'runs');
-  if (!fs.existsSync(runsRoot)) return [];
-  return fs
-    .readdirSync(runsRoot, { withFileTypes: true })
-    .filter((d) => d.isDirectory() && fs.existsSync(path.join(runsRoot, d.name, 'state.json')))
-    .map((d) => path.join(runsRoot, d.name));
-}
-
-/**
- * Resolve a runId ("latest" or explicit slug/id) to its directory and state.json.
- */
-export function resolveRunDir(rootDir, runId) {
-  const runsRoot = path.join(rootDir, '.factory', 'runs');
-  if (!fs.existsSync(runsRoot)) {
-    throw new Error(`No factory runs found in ${runsRoot}. Run 'factory-state init' first.`);
-  }
-
-  if (!runId || runId === 'latest') {
-    const entries = runDirs(rootDir)
-      .map((dir) => {
-        const st = readState(dir);
-        return { dir, updated: st.updated_at || st.created_at || '' };
-      })
-      .sort((a, b) => b.updated.localeCompare(a.updated));
-
-    if (entries.length === 0) {
-      throw new Error(`No factory runs found in ${runsRoot}.`);
-    }
-    return entries[0].dir;
-  }
-
-  const exactPath = path.join(runsRoot, runId);
-  if (fs.existsSync(exactPath)) return exactPath;
-
-  // Allow matching by suffix slug
-  const matches = fs
-    .readdirSync(runsRoot, { withFileTypes: true })
-    .filter((d) => d.isDirectory() && (d.name === runId || d.name.endsWith(`-${runId}`)));
-
-  if (matches.length === 1) {
-    return path.join(runsRoot, matches[0].name);
-  }
-  throw new Error(`Factory run '${runId}' not found in ${runsRoot}.`);
-}
-
 /**
  * The run-specific strings the Stage pipeline puts into `next_action`: the CLI command, the Pi
  * runner, prompt-file paths and pack paths.
@@ -352,146 +297,14 @@ function dispatchFor(rootDir, config) {
   };
 }
 
-/**
- * Render PROGRESS.md (the low-resolution dashboard read on every session start).
- */
-function baselineLine(state) {
-  const baseline = state.baseline;
-  if (!baseline) return '';
-  if (baseline.failing.length === 0) return `- **Baseline**: all checks green at \`${baseline.sha}\`\n`;
-  return `- **Baseline**: already failing before this run (gated on changed files only, or not gated): ${baseline.failing.map((f) => `\`${f}\``).join(', ')}\n`;
+/** Open a run (`latest` by default) with the repo's config and dispatch strings. */
+function open(rootDir, runId, config = readConfig(rootDir)) {
+  return openRun(rootDir, runId, { config, dispatch: dispatchFor(rootDir, config) });
 }
 
-function renderProgressMarkdown(state, frontier, nextAction) {
-  const stageOrder = pipeline.PIPELINE.map((s) => s.name);
-  const currentIdx = stageOrder.indexOf(state.stage);
-  const artifactLines = pipeline.PIPELINE.filter((s) => s.artifact)
-    .map(({ artifact: { file, label } }) => {
-      const exists = fs.existsSync(path.join(state._runDir || '', file));
-      return `- ${label}: ${exists ? `[${file}](./${file})` : '_Pending_'}`;
-    })
-    .join('\n');
-
-  const stageBar = stageOrder
-    .map((s, idx) => {
-      if (state.stage === 'DONE' || idx < currentIdx) return `[x] ${s}`;
-      if (idx === currentIdx) return `[>] **${s}** (${state.status})`;
-      return `[ ] ${s}`;
-    })
-    .join('  →  ');
-
-  const ticketLines =
-    frontier.total === 0
-      ? '_No tickets generated yet._'
-      : [
-          ...frontier.done.map(
-            (t) => `- [x] **${t.id}: ${t.title}** (\`done\`${t.commit ? `, commit \`${t.commit}\`` : ''}) — [tickets/${t.file}](./tickets/${t.file})`
-          ),
-          ...frontier.claimed.map(
-            (t) => `- [/] **${t.id}: ${t.title}** (\`claimed\`) — [tickets/${t.file}](./tickets/${t.file})`
-          ),
-          ...frontier.unblocked.map(
-            (t) => `- [ ] **${t.id}: ${t.title}** (\`ready — on frontier\`) — [tickets/${t.file}](./tickets/${t.file})`
-          ),
-          ...frontier.blocked.map(
-            (t) =>
-              `- [ ] **${t.id}: ${t.title}** (\`blocked by: ${t.open_blockers.join(', ')}\`) — [tickets/${t.file}](./tickets/${t.file})`
-          ),
-        ].join('\n');
-
-  const decisionsLines =
-    (state.decisions || []).length === 0
-      ? '_No decisions recorded yet._'
-      : state.decisions.map((d) => `- **${d.at.slice(0, 10)}**: ${d.text}`).join('\n');
-
-  return `# Factory Run: ${state.title}
-
-- **Run ID**: \`${state.run_id}\`
-- **Mode**: \`${state.mode}\`
-- **Issue / Ref**: ${state.issue || 'Local prompt'}
-- **Branch**: \`${state.branch || 'n/a'}\` (base: \`${state.base_branch || 'unknown'}\` @ \`${state.base_sha || 'unknown'}\`)
-- **Lane**: \`${state.lane || 'standard'}\`${state.lane === 'quick' ? ' (SPEC skipped)' : ''}
-- **Review Round**: ${state.review_round} / ${state.max_review_rounds} (axes: ${pipeline.reviewAxes(state).join(', ')})
-${baselineLine(state)}
-## Pipeline Progress
-
-${stageBar}
-
-## Next Orchestrator Action
-
-> **${nextAction.action}**: ${nextAction.summary}
-
-## Artifacts
-
-- Problem Input: [00-problem.md](./00-problem.md)
-${artifactLines}
-
-## Tracer-Bullet Tickets (${frontier.done.length}/${frontier.total} Done)
-
-${ticketLines}
-
-## Decisions So Far
-
-${decisionsLines}
-`;
-}
-
-/**
- * Build the full run view (state + live ticket frontier + next action) without touching disk.
- */
-function buildRunView(runDir, state) {
-  const rootDir = path.resolve(runDir, '..', '..', '..'); // <root>/.factory/runs/<id>
-  const config = readConfig(rootDir);
-  const tickets = pipeline.ticketsFor(runDir, config);
-  const frontier = tickets.frontier();
-  const cleanState = { ...state };
-  delete cleanState._runDir;
-
-  cleanState.ticket_summary = {
-    total: frontier.total,
-    done: frontier.done.length,
-    unblocked: frontier.unblocked.map((t) => t.id),
-    claimed: frontier.claimed.map((t) => t.id),
-    blocked: frontier.blocked.map((t) => t.id),
-  };
-
-  const nextAction = pipeline.nextAction({ runDir, state: cleanState, config, tickets }, dispatchFor(rootDir, config));
-  return { ...cleanState, frontier, next_action: nextAction };
-}
-
-/**
- * Regenerate PROGRESS.md (only when its content changed). Never touches state.json,
- * so it is safe to call from read-only commands.
- */
-function refreshProgress(runDir, view) {
-  const { frontier, next_action: nextAction, ...state } = view;
-  const progressMd = renderProgressMarkdown({ ...state, _runDir: runDir }, frontier, nextAction);
-  const progressPath = path.join(runDir, 'PROGRESS.md');
-  const current = fs.existsSync(progressPath) ? fs.readFileSync(progressPath, 'utf8') : null;
-  if (current !== progressMd) writeFileAtomic(progressPath, progressMd);
-}
-
-/**
- * Persist a state transition: bump updated_at, write state.json atomically, regenerate PROGRESS.md.
- * Only mutating commands may call this — updated_at decides which run is "latest".
- */
-function saveRunState(runDir, state) {
-  state.updated_at = new Date().toISOString();
-  const view = buildRunView(runDir, state);
-  const { frontier, next_action: _nextAction, ...persisted } = view;
-  writeFileAtomic(path.join(runDir, 'state.json'), JSON.stringify(persisted, null, 2) + '\n');
-  refreshProgress(runDir, view);
-  return view;
-}
-
-function readState(runDir) {
-  return JSON.parse(fs.readFileSync(path.join(runDir, 'state.json'), 'utf8'));
-}
-
-function pushDecision(state, text) {
-  state.decisions = state.decisions || [];
-  state.decisions.push({ at: new Date().toISOString(), stage: state.stage, text });
-}
+const decide = (text) => (state, { at }) => {
+  (state.decisions ||= []).push({ at, stage: state.stage, text });
+};
 
 /**
  * Uncommitted changes outside .factory/ (which the factory itself writes), as an indented list of
@@ -589,8 +402,7 @@ export function initRun(rootDir, options = {}) {
   const datePrefix = new Date().toISOString().slice(0, 10);
   const runId = options.runId || `${datePrefix}-${slug}`;
 
-  const runDir = path.join(rootDir, '.factory', 'runs', runId);
-  if (fs.existsSync(path.join(runDir, 'state.json'))) {
+  if (fs.existsSync(path.join(rootDir, '.factory', 'runs', runId, 'state.json'))) {
     throw new Error(
       `Factory run '${runId}' already exists. Resume it with 'resume ${runId}', or pick a different slug.`
     );
@@ -616,108 +428,73 @@ export function initRun(rootDir, options = {}) {
     });
   }
 
-  fs.mkdirSync(path.join(runDir, 'tickets'), { recursive: true });
-  fs.mkdirSync(path.join(runDir, 'research'), { recursive: true });
-  fs.mkdirSync(path.join(runDir, 'reviews'), { recursive: true });
-
   const mode = options.mode || config.default_mode || 'interactive';
   const lane = options.lane === 'quick' ? 'quick' : 'standard';
-
-  const problemContent = `# Problem Statement
-
-- **Run ID:** ${runId}
-- **Issue Reference:** ${options.issue || 'None'}
-- **Created At:** ${new Date().toISOString()}
-
-## Raw Request
-
-${options.prompt || title}
-`;
-  fs.writeFileSync(path.join(runDir, '00-problem.md'), problemContent, 'utf8');
-
-  const initialState = {
-    run_id: runId,
-    title: String(title).slice(0, 100),
-    slug,
-    issue: options.issue || null,
-    mode,
-    stage: 'TRIAGE',
-    status: 'ACTIVE',
-    branch,
-    base_branch: baseBranch,
-    base_sha: baseSha,
-    lane,
-    strictness: config.strictness || 'greenfield',
-    security_review: resolveSecurityReview(config),
-    baseline,
-    review_round: 0,
-    max_review_rounds: config.max_review_rounds || 3,
-    spec_approved: mode === 'afk' || lane === 'quick',
-    decisions: [],
-    history: [
-      {
-        at: new Date().toISOString(),
-        event: 'INIT',
-        stage: 'TRIAGE',
-        note:
-          `Initialized ${lane} run in '${mode}' mode${branch ? ` on branch '${branch}'` : ''}` +
-          `${baseline && baseline.failing.length ? ` (accepted failing baseline: ${baseline.failing.join(', ')})` : ''}.`,
+  const run = createRun(
+    rootDir,
+    {
+      facts: {
+        run_id: runId,
+        title: String(title).slice(0, 100),
+        slug,
+        issue: options.issue || null,
+        mode,
+        branch,
+        base_branch: baseBranch,
+        base_sha: baseSha,
+        lane,
+        strictness: config.strictness || 'greenfield',
+        security_review: resolveSecurityReview(config),
+        baseline,
+        max_review_rounds: config.max_review_rounds || 3,
+        spec_approved: mode === 'afk' || lane === 'quick',
       },
-    ],
-    created_at: new Date().toISOString(),
-  };
-
-  return saveRunState(runDir, initialState);
+      request: options.prompt || title,
+      note:
+        `Initialized ${lane} run in '${mode}' mode${branch ? ` on branch '${branch}'` : ''}` +
+        `${baseline && baseline.failing.length ? ` (accepted failing baseline: ${baseline.failing.join(', ')})` : ''}.`,
+    },
+    { config, dispatch: dispatchFor(rootDir, config) }
+  );
+  return run.view();
 }
 
 /**
  * Inspect the current status, ticket frontier, and next orchestrator action for a run.
+ * Read-only: it refreshes PROGRESS.md but never rewrites state.json.
  */
 export function getRunStatus(rootDir, runId = 'latest') {
-  const runDir = resolveRunDir(rootDir, runId);
-  const view = buildRunView(runDir, readState(runDir));
-  refreshProgress(runDir, view);
-  return view;
+  return open(rootDir, runId).refreshProgress();
 }
 
 /**
- * List all runs in .factory/runs/.
+ * List all runs in .factory/runs/, the most recently updated first.
  */
 export function listRuns(rootDir) {
-  return runDirs(rootDir)
-    .map((runDir) => {
-      const st = buildRunView(runDir, readState(runDir));
-      return {
-        run_id: st.run_id,
-        title: st.title,
-        stage: st.stage,
-        status: st.status,
-        mode: st.mode,
-        tickets_done: st.frontier.done.length,
-        tickets_total: st.frontier.total,
-        next_action: st.next_action.action,
-        updated_at: st.updated_at,
-      };
-    })
-    .sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+  const config = readConfig(rootDir);
+  return allRuns(rootDir, { config, dispatch: dispatchFor(rootDir, config) }).map((run) => {
+    const st = run.view();
+    return {
+      run_id: st.run_id,
+      title: st.title,
+      stage: st.stage,
+      status: st.status,
+      mode: st.mode,
+      tickets_done: st.frontier.done.length,
+      tickets_total: st.frontier.total,
+      next_action: st.next_action.action,
+      updated_at: st.updated_at,
+    };
+  });
 }
 
 /**
  * Claim an unblocked frontier ticket before spawning slice-builder.
  */
 export function claimTicket(rootDir, runId, ticketId) {
-  const runDir = resolveRunDir(rootDir, runId);
-  const state = readState(runDir);
-  const ticket = pipeline.ticketsFor(runDir, readConfig(rootDir)).claim(ticketId);
-
-  state.history.push({
-    at: new Date().toISOString(),
-    event: 'CLAIM_TICKET',
-    stage: state.stage,
-    ticket: ticket.id,
-  });
-
-  return saveRunState(runDir, state);
+  const run = open(rootDir, runId);
+  const ticket = run.tickets().claim(ticketId);
+  return run.update('CLAIM_TICKET', { ticket: ticket.id }, () => {});
 }
 
 function isAncestor(rootDir, ancestor, descendant) {
@@ -727,8 +504,10 @@ function isAncestor(rootDir, ancestor, descendant) {
 /**
  * Check what git can prove about a slice: everything is committed, the commit exists, is new on this
  * run's branch, and (unless the ticket opts out) the slice's commits touched at least one test file.
+ * The slice's commits start after the latest earlier slice: the done ticket whose `**Commit:**` this
+ * commit builds on most recently, else the run's base.
  */
-function assertSliceCommitted(rootDir, state, ticket, commitRef) {
+function assertSliceCommitted(rootDir, state, ticket, commitRef, doneTickets) {
   const dirty = dirtyFiles(rootDir);
   if (dirty) {
     throw new Error(
@@ -753,14 +532,12 @@ function assertSliceCommitted(rootDir, state, ticket, commitRef) {
   }
 
   if (ticket.test_change_required && baseFull) {
-    // The latest earlier slice commit this one builds on; stop at the first hit (one git call each).
     let previous = null;
-    const history = state.history || [];
-    for (let i = history.length - 1; i >= 0 && !previous; i--) {
-      const h = history[i];
-      if (h.event !== 'COMPLETE_TICKET' || !h.commit) continue;
-      const sha = git(rootDir, ['rev-parse', '--verify', '--quiet', `${h.commit}^{commit}`]);
-      if (sha && sha !== commitFull && isAncestor(rootDir, sha, commitFull)) previous = sha;
+    for (const done of doneTickets) {
+      if (!done.commit) continue;
+      const sha = git(rootDir, ['rev-parse', '--verify', '--quiet', `${done.commit}^{commit}`]);
+      if (!sha || sha === commitFull || !isAncestor(rootDir, sha, commitFull)) continue;
+      if (!previous || isAncestor(rootDir, previous, sha)) previous = sha;
     }
     const from = previous || baseFull;
     const files = (git(rootDir, ['diff', '--name-only', '--relative', `${from}..${commitFull}`]) || '')
@@ -790,17 +567,18 @@ export function completeTicket(rootDir, runId, ticketId, options = {}) {
     );
   }
 
-  const runDir = resolveRunDir(rootDir, runId);
-  const state = readState(runDir);
   const config = loadConfig(rootDir);
-  const tickets = pipeline.ticketsFor(runDir, config);
+  const run = open(rootDir, runId, config);
+  const { state } = run;
+  const tickets = run.tickets();
   // Ticket-only rules first (claimed, every criterion ticked); markDone re-checks them.
   const ticket = tickets.assertCompletable(ticketId);
   const { components } = ticket;
 
   let commitSha = options.commit || null;
   if (isGitRepo(rootDir) && state.base_sha) {
-    commitSha = assertSliceCommitted(rootDir, state, ticket, options.commit || 'HEAD');
+    const doneTickets = tickets.list().filter((t) => t.status === 'done');
+    commitSha = assertSliceCommitted(rootDir, state, ticket, options.commit || 'HEAD', doneTickets);
   } else if (!commitSha) {
     commitSha = git(rootDir, ['rev-parse', '--short', 'HEAD']) || null;
   }
@@ -830,18 +608,7 @@ export function completeTicket(rootDir, runId, ticketId, options = {}) {
     ],
   });
 
-  state.history.push({
-    at: new Date().toISOString(),
-    event: 'COMPLETE_TICKET',
-    stage: state.stage,
-    ticket: ticket.id,
-    commit: commitSha,
-    components,
-    verified,
-    skipped,
-  });
-
-  return saveRunState(runDir, state);
+  return run.update('COMPLETE_TICKET', { ticket: ticket.id, commit: commitSha, components, verified, skipped }, () => {});
 }
 
 /**
@@ -849,9 +616,8 @@ export function completeTicket(rootDir, runId, ticketId, options = {}) {
  * Read-only: used by reviewers and pr-publisher for the final green check.
  */
 export function verifyRun(rootDir, runId = 'latest', options = {}) {
-  const runDir = resolveRunDir(rootDir, runId);
-  const state = readState(runDir);
   const config = loadConfig(rootDir);
+  const { state } = open(rootDir, runId, config);
   const result = runVerification(rootDir, config, {
     context: `Verification of run '${state.run_id}'`,
     components: options.components || null,
@@ -862,49 +628,40 @@ export function verifyRun(rootDir, runId = 'latest', options = {}) {
   return { run_id: state.run_id, passed: true, ...result };
 }
 
+/** Check the run's Stage Gate and record the transition it returns. A Stage without a gate changes nothing. */
+function advanceRun(run, config) {
+  const { state, event, detail } = pipeline.advance({ runDir: run.dir, state: run.state, config });
+  return event ? run.update(event, detail, () => state) : run.view();
+}
+
 /**
  * Validate the current Stage Gate and advance the Factory Run to the next stage.
  */
 export function advanceStage(rootDir, runId = 'latest') {
-  const runDir = resolveRunDir(rootDir, runId);
-  return saveRunState(runDir, pipeline.advance({ runDir, state: readState(runDir), config: loadConfig(rootDir) }));
+  const config = loadConfig(rootDir);
+  return advanceRun(open(rootDir, runId, config), config);
 }
 
 /**
  * Record human approval to clear WAITING_FOR_HUMAN, and advance when the current Stage was the
- * one waiting for approval.
+ * one waiting for approval. The approval stands even when that Stage Gate still fails.
  */
 export function approveRun(rootDir, runId = 'latest', note = 'Approved by user') {
-  const runDir = resolveRunDir(rootDir, runId);
-  const { state, advance } = pipeline.approve(readState(runDir));
-
-  pushDecision(state, note);
-  state.history.push({
-    at: new Date().toISOString(),
-    event: 'HUMAN_APPROVED',
-    stage: state.stage,
-    note,
+  const config = loadConfig(rootDir);
+  const run = open(rootDir, runId, config);
+  const { state, advance } = pipeline.approve(run.state);
+  const approved = run.update('HUMAN_APPROVED', { note }, (_, stamp) => {
+    decide(note)(state, stamp);
+    return state;
   });
-
-  if (!advance) return saveRunState(runDir, state);
-  let advanced;
-  try {
-    advanced = pipeline.advance({ runDir, state, config: loadConfig(rootDir) });
-  } catch (err) {
-    saveRunState(runDir, state); // the approval stands even when the gate still fails
-    throw err;
-  }
-  return saveRunState(runDir, advanced);
+  return advance ? advanceRun(run, config) : approved;
 }
 
 /**
  * Record a key domain or architectural decision in state.json and PROGRESS.md.
  */
 export function recordDecision(rootDir, runId, decisionText) {
-  const runDir = resolveRunDir(rootDir, runId);
-  const state = readState(runDir);
-  pushDecision(state, decisionText);
-  return saveRunState(runDir, state);
+  return open(rootDir, runId).update('DECISION_RECORDED', { text: decisionText }, decide(decisionText));
 }
 
 /**
@@ -1011,7 +768,7 @@ function runCli() {
       case 'status': {
         const target = positional[1];
         if (!target) {
-          if (runDirs(rootDir).length === 0) {
+          if (allRuns(rootDir).length === 0) {
             console.log(JSON.stringify({ runs: [], message: 'No factory runs found.' }, null, 2));
           } else {
             console.log(JSON.stringify(getRunStatus(rootDir, 'latest'), null, 2));

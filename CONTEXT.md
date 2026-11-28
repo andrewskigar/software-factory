@@ -3,6 +3,8 @@
 Canonical vocabulary used across the factory orchestrator, state engine, and sub-agents.
 
 - **Factory Run (`Run`)**: One tracked execution of the factory solving one problem, bug or feature, stored in `.factory/runs/<run-id>/`.
+- **Run State (`state.json`)**: The facts a run owns: its id, title, mode, lane, Stage and status, branch and base commit, strictness, Baseline, review round, decisions and Run History. Sub-agents read it directly (for example `base_sha`, `strictness`, `lane`), so its field names are a contract. Anything derivable from the run's artifacts, such as ticket counts or the Frontier, is not part of it.
+- **Run History (`history`)**: The run's append-only audit log of what happened (init, claims, completions, Stage transitions, approvals), each entry stamped with its time and Stage. It is for humans and PROGRESS.md; no gate reads it. Facts a gate needs, such as a slice's commit, live in the artifact that owns them. _Avoid_: event log, journal.
 - **Orchestrator**: The top-level `/factory` agent. It reads disk state, dispatches stage sub-agents, enforces stage gates and handles human checkpoints, without writing production code itself.
 - **Stage**: A phase of a run: `TRIAGE`, `SPEC`, `IMPLEMENT`, `REVIEW`, `PR`, `DONE`. Each Stage has the artifact it produces (if any), its Next Action, its Stage Gate, and whether it waits for human approval (only `SPEC`, in interactive mode). _Avoid_: phase, step.
 - **Next Action (`next_action`)**: The one instruction the state engine gives the Orchestrator for a run, derived from its current Stage and status: spawn a sub-agent, claim a ticket, advance, or wait for a human.
