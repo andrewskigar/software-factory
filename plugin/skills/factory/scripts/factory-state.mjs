@@ -2,16 +2,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import {
-  SKILL_DIR,
-  canonicalLanguage,
-  detectComponents,
-  detectStrictness,
-  languageFamily,
-  packsFor,
-} from './lib/detect.mjs';
-import { git, gitOrThrow, isGitRepo } from './lib/git.mjs';
-import { captureBaseline, isTestFile, runVerification, selectComponents } from './lib/verify.mjs';
+import { packPaths, readConfig, securityReview, setupConfig } from './lib/config.mjs';
+import { SKILL_DIR, detectComponents } from './lib/detect.mjs';
+import { git, gitOrThrow, isGitRepo, localBranchExists } from './lib/git.mjs';
+import { captureBaseline, isTestFile, runVerification } from './lib/verify.mjs';
 import { slugify } from './lib/tickets.mjs';
 import * as pipeline from './lib/stages.mjs';
 import { allRuns, createRun, openRun } from './lib/run.mjs';
@@ -20,255 +14,24 @@ import { allRuns, createRun, openRun } from './lib/run.mjs';
 export { detectComponents } from './lib/detect.mjs';
 export { normalizeCommandForPlatform } from './lib/verify.mjs';
 
-function localBranchExists(cwd, name) {
-  return git(cwd, ['rev-parse', '--verify', '--quiet', `refs/heads/${name}`]) !== null;
-}
-
-function branchExists(cwd, name) {
-  return (
-    localBranchExists(cwd, name) ||
-    git(cwd, ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${name}`]) !== null
-  );
+function toPosix(p) {
+  return p.replace(/\\/g, '/');
 }
 
 /**
- * Detect the branch PRs should target. A configured branch is kept only if it actually exists,
- * so a stale default (e.g. 'main' in a 'master' repo) is corrected on the next setup.
- */
-function detectBaseBranch(rootDir, configuredBranch = null) {
-  if (!isGitRepo(rootDir)) return configuredBranch ?? 'main';
-  if (configuredBranch && branchExists(rootDir, configuredBranch)) return configuredBranch;
-
-  const originHead = git(rootDir, ['symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD']);
-  if (originHead) return originHead.replace('refs/remotes/origin/', '');
-
-  for (const candidate of ['main', 'master', 'trunk', 'develop']) {
-    if (branchExists(rootDir, candidate)) return candidate;
-  }
-  return git(rootDir, ['branch', '--show-current']) || configuredBranch || 'main';
-}
-
-
-const CONFIG_DEFAULTS = {
-  version: 2,
-  tracker: 'local',
-  base_branch: 'main',
-  default_mode: 'interactive',
-  max_review_rounds: 3,
-  strictness: 'greenfield',
-  security_review: 'auto',
-  ticket_verification: 'full',
-  baseline: 'check',
-};
-
-function normalizeComponent(component) {
-  const base = {
-    name: component.name || 'root',
-    path: component.path || '.',
-    language: canonicalLanguage(component.language) || 'generic',
-    language_version: component.language_version ?? null,
-    frameworks: component.frameworks || [],
-    project_type: component.project_type || 'unknown',
-    ...component,
-  };
-  base.language = canonicalLanguage(base.language) || 'generic';
-  base.commands = { prepare: null, test: null, typecheck: null, lint: null, ...(component.commands || {}) };
-  base.scoped_commands = { test: null, typecheck: null, lint: null, ...(component.scoped_commands || {}) };
-  if (base.extensions === undefined) base.extensions = null;
-  const extra = (component.extra_packs || []).map((p) => toPosix(String(p)));
-  base.packs = [...new Set([...packsFor(base), ...extra])];
-  return base;
-}
-
-/**
- * Accept both config v2 (components) and v1 (single top-level language + *_cmd fields).
- * A v1 config becomes one component at the repo root, so old installs keep working.
- */
-function normalizeConfig(raw) {
-  if (!raw) return null;
-  if (Array.isArray(raw.components)) {
-    return { ...CONFIG_DEFAULTS, ...raw, version: 2, components: raw.components.map(normalizeComponent) };
-  }
-  const { language, language_reference: _ref, test_cmd, typecheck_cmd, lint_cmd, ...rest } = raw;
-  const component = normalizeComponent({
-    name: 'root',
-    path: '.',
-    language: language || 'generic',
-    commands: { test: test_cmd ?? null, typecheck: typecheck_cmd ?? null, lint: lint_cmd ?? null },
-  });
-  return { ...CONFIG_DEFAULTS, ...rest, version: 2, components: [component] };
-}
-
-const configPathOf = (rootDir) => path.join(rootDir, '.factory', 'config.json');
-
-/** .factory/config.json normalised to v2, or null when the repo has none yet. */
-function readConfig(rootDir) {
-  const configPath = configPathOf(rootDir);
-  return fs.existsSync(configPath) ? normalizeConfig(JSON.parse(fs.readFileSync(configPath, 'utf8'))) : null;
-}
-
-/** User-set values win (including `false` = disabled); null means "detect". */
-function mergeCommandSet(existing = {}, detected = {}) {
-  const merged = { ...detected };
-  for (const [key, value] of Object.entries(existing)) {
-    if (value !== null && value !== undefined) merged[key] = value;
-    else if (!(key in merged)) merged[key] = null;
-  }
-  return merged;
-}
-
-function mergeComponents(existing, detected) {
-  const used = new Set();
-  const merged = detected.map((found) => {
-    const prior = existing.find(
-      (e) => !used.has(e) && e.path === found.path && languageFamily(e.language) === languageFamily(found.language)
-    );
-    if (!prior) return normalizeComponent(found);
-    used.add(prior);
-    return normalizeComponent({
-      ...found,
-      name: prior.name,
-      extra_packs: prior.extra_packs,
-      extensions: prior.extensions ?? found.extensions,
-      commands: mergeCommandSet(prior.commands, found.commands),
-      scoped_commands: mergeCommandSet(prior.scoped_commands, found.scoped_commands),
-    });
-  });
-  for (const prior of existing) {
-    if (used.has(prior)) continue;
-    const hasCommands = Object.values(prior.commands || {}).some(Boolean);
-    if (prior.language === 'generic' && detected.length > 0 && !hasCommands) continue;
-    merged.push(normalizeComponent(prior));
-  }
-  return merged;
-}
-
-const COMMAND_OPTIONS = {
-  prepareCmd: ['commands', 'prepare'],
-  testCmd: ['commands', 'test'],
-  typecheckCmd: ['commands', 'typecheck'],
-  lintCmd: ['commands', 'lint'],
-  scopedTestCmd: ['scoped_commands', 'test'],
-  scopedTypecheckCmd: ['scoped_commands', 'typecheck'],
-  scopedLintCmd: ['scoped_commands', 'lint'],
-};
-
-function applyComponentOptions(components, options) {
-  const commandKeys = Object.keys(COMMAND_OPTIONS).filter((k) => options[k] !== undefined && options[k] !== null);
-  if (commandKeys.length === 0 && !options.language) return components;
-
-  let target;
-  if (options.component) {
-    target = components.find((c) => c.name === options.component);
-    if (!target) {
-      throw new Error(
-        `Unknown component '${options.component}'. Configured components: ${components.map((c) => c.name).join(', ')}.`
-      );
-    }
-  } else if (components.length === 1) {
-    target = components[0];
-  } else {
-    throw new Error(
-      `This repo has several components (${components.map((c) => c.name).join(', ')}); pass --component <name> ` +
-        `to say which one the command/language option applies to.`
-    );
-  }
-
-  for (const key of commandKeys) {
-    const [group, step] = COMMAND_OPTIONS[key];
-    const value = options[key];
-    target[group][step] = value === 'none' || value === false ? false : String(value);
-  }
-  if (options.language) {
-    target.language = canonicalLanguage(options.language);
-    target.packs = normalizeComponent({ ...target, packs: undefined }).packs;
-  }
-  return components;
-}
-
-function parseSecurityOption(value) {
-  if (value === undefined || value === null) return undefined;
-  if (value === true || value === 'true' || value === 'on') return true;
-  if (value === false || value === 'false' || value === 'off') return false;
-  return 'auto';
-}
-
-/**
- * Detect every component (language, version, frameworks, project type, installed tools) and write
- * .factory/config.json. Values the user already set are kept; only nulls are re-detected.
+ * The `setup` command: detect and write the Factory Config, and make sure .factory/runs exists.
+ * Setup (and `init`, in a repo without a config) is the only writer of .factory/config.json.
  */
 export function setupFactory(rootDir, options = {}) {
   fs.mkdirSync(path.join(rootDir, '.factory', 'runs'), { recursive: true });
-  const existing = readConfig(rootDir);
+  return setupConfig(rootDir, options);
+}
 
-  let components = mergeComponents(existing?.components || [], detectComponents(rootDir));
-  if (components.length === 0) {
-    components = [normalizeComponent({ name: 'root', path: '.', language: 'generic' })];
-  }
-  components = applyComponentOptions(components, options);
-
-  let tracker = options.tracker ?? existing?.tracker ?? null;
-  if (!tracker) {
-    const trackerDocPath = path.join(rootDir, 'docs', 'agents', 'issue-tracker.md');
-    if (fs.existsSync(trackerDocPath)) {
-      const content = fs.readFileSync(trackerDocPath, 'utf8').toLowerCase();
-      if (content.includes('github') || content.includes('gh issue')) tracker = 'github';
-      else if (content.includes('gitlab') || content.includes('glab')) tracker = 'gitlab';
-      else tracker = 'local';
-    } else {
-      const remote = git(rootDir, ['remote', 'get-url', 'origin']) || '';
-      if (remote.includes('github.com')) tracker = 'github';
-      else if (remote.includes('gitlab')) tracker = 'gitlab';
-      else tracker = 'local';
-    }
-  }
-
-  const D = CONFIG_DEFAULTS;
-  const config = {
-    ...(existing || {}),
-    version: 2,
-    tracker,
-    base_branch: options.baseBranch ?? detectBaseBranch(rootDir, existing?.base_branch ?? null),
-    default_mode: options.mode ?? existing?.default_mode ?? D.default_mode,
-    max_review_rounds: Number(options.maxReviewRounds ?? existing?.max_review_rounds ?? D.max_review_rounds),
-    strictness: options.strictness ?? existing?.strictness ?? detectStrictness(rootDir),
-    security_review: parseSecurityOption(options.securityReview) ?? existing?.security_review ?? D.security_review,
-    ticket_verification: options.ticketVerification ?? existing?.ticket_verification ?? D.ticket_verification,
-    baseline: options.baseline ?? existing?.baseline ?? D.baseline,
-    components,
-    updated_at: new Date().toISOString(),
-  };
-
-  fs.writeFileSync(configPathOf(rootDir), JSON.stringify(config, null, 2) + '\n', 'utf8');
+/** The Factory Config, for a command that cannot run without one. */
+function requireConfig(rootDir) {
+  const config = readConfig(rootDir);
+  if (!config) throw new Error(`No .factory/config.json: run 'factory-state setup' first.`);
   return config;
-}
-
-/**
- * Load .factory/config.json (normalised to v2) or initialize it if missing.
- */
-export function loadConfig(rootDir) {
-  return readConfig(rootDir) ?? setupFactory(rootDir, {});
-}
-
-/** Whether this run gets the third (security) review axis. */
-function resolveSecurityReview(config) {
-  if (config.security_review === true) return true;
-  if (config.security_review === false) return false;
-  return (config.components || []).some((c) => c.project_type === 'backend');
-}
-
-/** Absolute paths of the packs an agent must read for the given components. */
-function packPathsFor(config, componentNames, rootDir = process.cwd()) {
-  const components = selectComponents(config, componentNames);
-  const rel = ['references/precedence.md'];
-  for (const c of components) for (const p of c.packs || []) if (!rel.includes(p)) rel.push(p);
-  rel.push('references/seams.md');
-  // Built-in packs live in the skill; extra_packs may point at files in the repo itself.
-  return rel.map((p) => toPosix(p.startsWith('references/') ? path.join(SKILL_DIR, p) : path.resolve(rootDir, p)));
-}
-
-function toPosix(p) {
-  return p.replace(/\\/g, '/');
 }
 
 /**
@@ -293,7 +56,7 @@ function dispatchFor(rootDir, config) {
     // Pi has no native sub-agents; this runner starts each one as an isolated `pi -p` process.
     piRunner: `${cliCommand(rootDir, 'pi-subagent.mjs')} run`,
     promptFile,
-    packsFor: (names) => (config?.components?.length ? packPathsFor(config, names, rootDir) : []),
+    packsFor: (names) => (config?.components?.length ? packPaths(config, names, rootDir) : []),
   };
 }
 
@@ -396,7 +159,7 @@ function assertBaselineAccepted(baseline, accepted) {
 }
 
 export function initRun(rootDir, options = {}) {
-  const config = loadConfig(rootDir);
+  const config = readConfig(rootDir) ?? setupFactory(rootDir, {});
   const title = options.title || options.slug || options.prompt || 'factory-run';
   const slug = slugify(options.slug || title);
   const datePrefix = new Date().toISOString().slice(0, 10);
@@ -409,7 +172,7 @@ export function initRun(rootDir, options = {}) {
   }
 
   // Git preparation happens before anything is written, so a refusal leaves no half-created run.
-  const baseBranch = config.base_branch || 'main';
+  const baseBranch = config.base_branch;
   let baseSha = options.baseSha || null;
   let branch = options.branch || null;
   let baseline = null;
@@ -428,7 +191,7 @@ export function initRun(rootDir, options = {}) {
     });
   }
 
-  const mode = options.mode || config.default_mode || 'interactive';
+  const mode = options.mode || config.default_mode;
   const lane = options.lane === 'quick' ? 'quick' : 'standard';
   const run = createRun(
     rootDir,
@@ -443,10 +206,10 @@ export function initRun(rootDir, options = {}) {
         base_branch: baseBranch,
         base_sha: baseSha,
         lane,
-        strictness: config.strictness || 'greenfield',
-        security_review: resolveSecurityReview(config),
+        strictness: config.strictness,
+        security_review: securityReview(config),
         baseline,
-        max_review_rounds: config.max_review_rounds || 3,
+        max_review_rounds: config.max_review_rounds,
         spec_approved: mode === 'afk' || lane === 'quick',
       },
       request: options.prompt || title,
@@ -567,7 +330,7 @@ export function completeTicket(rootDir, runId, ticketId, options = {}) {
     );
   }
 
-  const config = loadConfig(rootDir);
+  const config = requireConfig(rootDir);
   const run = open(rootDir, runId, config);
   const { state } = run;
   const tickets = run.tickets();
@@ -616,7 +379,7 @@ export function completeTicket(rootDir, runId, ticketId, options = {}) {
  * Read-only: used by reviewers and pr-publisher for the final green check.
  */
 export function verifyRun(rootDir, runId = 'latest', options = {}) {
-  const config = loadConfig(rootDir);
+  const config = requireConfig(rootDir);
   const { state } = open(rootDir, runId, config);
   const result = runVerification(rootDir, config, {
     context: `Verification of run '${state.run_id}'`,
@@ -638,7 +401,7 @@ function advanceRun(run, config) {
  * Validate the current Stage Gate and advance the Factory Run to the next stage.
  */
 export function advanceStage(rootDir, runId = 'latest') {
-  const config = loadConfig(rootDir);
+  const config = requireConfig(rootDir);
   return advanceRun(open(rootDir, runId, config), config);
 }
 
@@ -647,7 +410,7 @@ export function advanceStage(rootDir, runId = 'latest') {
  * one waiting for approval. The approval stands even when that Stage Gate still fails.
  */
 export function approveRun(rootDir, runId = 'latest', note = 'Approved by user') {
-  const config = loadConfig(rootDir);
+  const config = requireConfig(rootDir);
   const run = open(rootDir, runId, config);
   const { state, advance } = pipeline.approve(run.state);
   const approved = run.update('HUMAN_APPROVED', { note }, (_, stamp) => {

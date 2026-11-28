@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { setupFactory } from '../.agents/skills/factory/scripts/factory-state.mjs';
+import { setupConfig } from '../.agents/skills/factory/scripts/lib/config.mjs';
 import { antigravityHooks, claudeGuardHook, piGuardExtension } from '../.agents/skills/factory/scripts/lib/harness.mjs';
 
 const SOURCE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -237,7 +237,7 @@ export function installFactory(options = {}) {
   let config = null;
   if (!isGlobal && (options.initConfig ?? true)) {
     if (dryRun) result.configWouldBeWritten = path.join(repoRoot, '.factory', 'config.json');
-    else config = setupFactory(repoRoot, options.configOptions || {});
+    else config = setupConfig(repoRoot, options.configOptions || {});
   }
 
   const extra = [];

@@ -191,6 +191,15 @@ test('guard understands Antigravity and Pi tool calls', (t) => {
   assert.equal(evaluate({ tool_name: 'write', tool_input: { path: '.factory/runs/r/reviews/round-1-standards.md' }, cwd: repo }), null);
 });
 
+test('guard reads the base branch through the Factory Config, default included', (t) => {
+  const repo = tmp(t, 'factory-guard-config-');
+  fs.mkdirSync(path.join(repo, '.factory'));
+  fs.writeFileSync(path.join(repo, '.factory', 'config.json'), JSON.stringify({ version: 2, components: [] }));
+
+  assert.match(evaluate({ tool_name: 'Bash', tool_input: { command: 'git push origin main' }, cwd: repo }), /base branch 'main'/);
+  assert.equal(evaluate({ tool_name: 'Bash', tool_input: { command: 'git push origin factory/run' }, cwd: repo }), null);
+});
+
 test('guard CLI answers Antigravity hooks with a decision object', (t) => {
   const repo = tmp(t, 'factory-guard-cli-');
   fs.mkdirSync(path.join(repo, '.factory'));

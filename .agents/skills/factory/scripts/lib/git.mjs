@@ -25,6 +25,10 @@ export function gitOrThrow(cwd, args, context) {
   }
 }
 
+export function localBranchExists(cwd, name) {
+  return git(cwd, ['rev-parse', '--verify', '--quiet', `refs/heads/${name}`]) !== null;
+}
+
 export function isGitRepo(cwd) {
   return git(cwd, ['rev-parse', '--is-inside-work-tree']) === 'true';
 }

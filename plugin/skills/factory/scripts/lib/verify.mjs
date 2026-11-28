@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { STEPS } from './detect.mjs';
+import { selectComponents } from './config.mjs';
 import { git, isGitRepo } from './git.mjs';
 
 const LAST_OUTPUT_LINES = 40;
@@ -77,20 +78,6 @@ function runShellCommand(command, cwd, timeoutMs) {
       : `exit code ${proc.status}`;
   const tail = `${proc.stdout || ''}\n${proc.stderr || ''}`.trim().split(/\r?\n/).slice(-LAST_OUTPUT_LINES).join('\n');
   return { ok, reason: ok ? null : reason, tail, duration_ms: durationMs };
-}
-
-/** Pick components by name; null/empty/'all' means every component. */
-export function selectComponents(config, names) {
-  const all = config.components || [];
-  if (!names || names.length === 0 || names.includes('all')) return all;
-  const selected = all.filter((c) => names.includes(c.name));
-  const unknown = names.filter((n) => !all.some((c) => c.name === n));
-  if (unknown.length > 0) {
-    throw new Error(
-      `Unknown component(s) ${unknown.join(', ')}. Configured components: ${all.map((c) => c.name).join(', ') || 'none'}.`
-    );
-  }
-  return selected;
 }
 
 function timeoutFor(config) {

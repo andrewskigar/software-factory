@@ -10,6 +10,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { readConfig } from './lib/config.mjs';
 import { parseFrontmatter } from './lib/harness.mjs';
 
 const AGENTS_DIR = fileURLToPath(new URL('../agents/', import.meta.url));
@@ -69,9 +70,10 @@ function findFactoryRoot(startDir) {
   }
 }
 
+/** The Factory Config's base branch (its default included), or null when the config can't be read. */
 function readBaseBranch(root) {
   try {
-    return JSON.parse(fs.readFileSync(path.join(root, '.factory', 'config.json'), 'utf8')).base_branch || null;
+    return readConfig(root)?.base_branch || null;
   } catch {
     return null;
   }
