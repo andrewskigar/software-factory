@@ -4,7 +4,6 @@
   "description": "Implements exactly one vertical tracer-bullet ticket with strict Red -> Green TDD at the agreed seam, following repo conventions, framework and language packs, then runs the component's checks and commits the slice.",
   "access": "write",
   "claude": {
-    "tools": "Read, Write, Edit, MultiEdit, Bash, Grep, Glob",
     "model": "inherit"
   },
   "antigravity": {

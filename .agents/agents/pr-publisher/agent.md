@@ -6,8 +6,6 @@ tools:
   - list_dir
   - find_by_name
   - grep_search
-  - search_web
-  - read_url_content
   - write_to_file
   - replace_file_content
   - multi_replace_file_content

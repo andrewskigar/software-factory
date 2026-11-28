@@ -4,7 +4,6 @@
   "description": "Read-only reviewer that audits the run's diff and tests against 01-brief.md, 02-spec.md and every ticket's acceptance criteria, and runs the full verification. Writes only its review report.",
   "access": "report",
   "claude": {
-    "tools": "Read, Write, Bash, Grep, Glob",
     "model": "sonnet"
   },
   "antigravity": {

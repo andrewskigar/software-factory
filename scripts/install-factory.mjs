@@ -7,14 +7,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setupConfig } from '../.agents/skills/factory/scripts/lib/config.mjs';
-import { antigravityHooks, claudeGuardHook, piGuardExtension } from '../.agents/skills/factory/scripts/lib/harness.mjs';
+import { HARNESSES as ADAPTERS } from '../.agents/skills/factory/scripts/lib/harnesses/index.mjs';
+
+export { mergeClaudeSettings } from '../.agents/skills/factory/scripts/lib/harnesses/index.mjs';
 
 const SOURCE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const GIT_ALLOW = ['status', 'diff', 'log', 'show', 'rev-parse', 'add', 'commit', 'branch', 'merge-base'].map(
-  (sub) => `Bash(git ${sub} *)`
-);
-
-const toPosix = (p) => p.replace(/\\/g, '/');
 
 function listFiles(dir) {
   const out = [];
@@ -82,49 +79,12 @@ function readJsonFile(filePath) {
   }
 }
 
-/** Permission rules for a configured command: the exact command, plus a prefix rule for {files}/{base_sha}. */
-function commandRules(command) {
-  if (!command || typeof command !== 'string') return [];
-  const placeholder = command.search(/\{(files|base_sha)\}/);
-  if (placeholder >= 0) {
-    const prefix = command.slice(0, placeholder).trim();
-    return prefix ? [`Bash(${prefix} *)`] : [];
-  }
-  return [`Bash(${command})`];
-}
-
-/**
- * Merge factory permissions and the guard hook into a Claude settings object without removing
- * anything the user has. Returns the merged object.
- */
-export function mergeClaudeSettings(settings, { allow = [], guardCommand }) {
-  const merged = { ...settings };
-  merged.permissions = { ...(settings.permissions || {}) };
-  const existingAllow = merged.permissions.allow || [];
-  merged.permissions.allow = [...existingAllow, ...allow.filter((rule) => !existingAllow.includes(rule))];
-
-  if (guardCommand) {
-    merged.hooks = { ...(settings.hooks || {}) };
-    const preToolUse = [...(merged.hooks.PreToolUse || [])];
-    const present = preToolUse.some((entry) => (entry.hooks || []).some((h) => String(h.command || '').includes('factory-guard.mjs')));
-    if (!present) {
-      preToolUse.push(claudeGuardHook(guardCommand));
-    }
-    merged.hooks.PreToolUse = preToolUse;
-  }
-  return merged;
-}
-
 /** Plan merging into a JSON file; `merge` returns the new object and must keep everything it doesn't own. */
 function planJson(filePath, merge) {
   const before = readJsonFile(filePath);
   const after = merge(before);
   if (JSON.stringify(before) === JSON.stringify(after)) return { action: 'unchanged', to: filePath };
   return { action: fs.existsSync(filePath) ? 'update' : 'create', to: filePath, text: JSON.stringify(after, null, 2) + '\n' };
-}
-
-function planSettings(filePath, patch) {
-  return planJson(filePath, (before) => mergeClaudeSettings(before, patch));
 }
 
 function planGitignore(repoRoot, trackRuns) {
@@ -142,12 +102,7 @@ function planText(to, text) {
   return readNormalized(to) === text ? { action: 'unchanged', to } : { action: 'update', to, text };
 }
 
-/** Plan merging the factory guard into an Antigravity hooks.json without touching other hooks. */
-function planAntigravityHooks(filePath, guardCommand) {
-  return planJson(filePath, (before) => ({ ...before, ...antigravityHooks(guardCommand) }));
-}
-
-export const HARNESSES = ['claude', 'antigravity', 'pi'];
+export const HARNESSES = ADAPTERS.map((h) => h.name);
 
 /** "all" | "claude" | "claude,pi" … → Set of harness names. */
 export function parseHarnesses(value) {
@@ -161,74 +116,46 @@ export function parseHarnesses(value) {
 }
 
 /**
- * Install (or preview with dryRun) the factory into a target repo, or globally, for Claude Code,
- * Google Antigravity and/or Pi.
+ * Install (or preview with dryRun) the factory into a target repo, or globally, for the chosen
+ * harnesses. Each harness's adapter says where its skill, agents and other files go, and which
+ * settings or hooks it merges in.
  */
 export function installFactory(options = {}) {
   const sourceRoot = path.resolve(options.sourceRoot || SOURCE_ROOT);
-  const src = {
-    skill: path.join(sourceRoot, '.agents', 'skills', 'factory'),
-    claudeAgents: path.join(sourceRoot, '.claude', 'agents'),
-    agyAgents: path.join(sourceRoot, '.agents', 'agents'),
-    piAgents: path.join(sourceRoot, 'pi', 'agents'),
-    piPrompts: path.join(sourceRoot, 'pi', 'prompts'),
-  };
-  if (!fs.existsSync(src.skill)) throw new Error(`Source skill directory not found at ${src.skill}`);
+  const skillSource = path.join(sourceRoot, '.agents', 'skills', 'factory');
+  if (!fs.existsSync(skillSource)) throw new Error(`Source skill directory not found at ${skillSource}`);
 
-  const harnesses = parseHarnesses(options.harness);
+  const chosen = parseHarnesses(options.harness);
+  const harnesses = ADAPTERS.filter((h) => chosen.has(h.name));
   const isGlobal = Boolean(options.global);
   const dryRun = Boolean(options.dryRun);
-  const home = options.homeDir || os.homedir();
-  const repoRoot = isGlobal ? null : path.resolve(options.targetDir || process.cwd());
+  const where = {
+    isGlobal,
+    home: options.homeDir || os.homedir(),
+    repoRoot: isGlobal ? null : path.resolve(options.targetDir || process.cwd()),
+    sourceRoot,
+  };
 
   const result = {
     mode: isGlobal ? 'global' : 'workspace',
-    harness: [...harnesses].join(','),
+    harness: harnesses.map((h) => h.name).join(','),
     dryRun,
-    targetRepoRoot: repoRoot,
+    targetRepoRoot: where.repoRoot,
   };
   const steps = [];
   const skillDests = new Set();
-  const addSkill = (dest) => {
-    if (skillDests.has(dest)) return;
-    skillDests.add(dest);
-    steps.push(...planTree(src.skill, dest, { owned: true }));
-  };
-
-  // Where each harness reads skills, agents, prompts and hooks.
-  const claudeRoot = isGlobal ? path.join(home, '.claude') : path.join(repoRoot, '.claude');
-  const agyRoot = isGlobal ? path.join(home, '.gemini', 'config') : path.join(repoRoot, '.agents');
-  const piRoot = isGlobal ? path.join(home, '.pi', 'agent') : path.join(repoRoot, '.pi');
-
-  if (harnesses.has('antigravity')) {
-    result.installedSkillPath = path.join(agyRoot, 'skills', 'factory');
-    result.installedAntigravityAgentsPath = path.join(agyRoot, 'agents');
-    addSkill(result.installedSkillPath);
-    steps.push(...planTree(src.agyAgents, result.installedAntigravityAgentsPath));
-  }
-
-  if (harnesses.has('claude')) {
-    result.installedClaudeSkillPath = path.join(claudeRoot, 'skills', 'factory');
-    result.installedClaudeAgentsPath = path.join(claudeRoot, 'agents');
-    addSkill(result.installedClaudeSkillPath);
-    // Not owned: the user's own agents in .claude/agents/ are left alone.
-    steps.push(...planTree(src.claudeAgents, result.installedClaudeAgentsPath));
-  }
-
-  if (harnesses.has('pi')) {
-    // Project skills: Pi reads .agents/skills/ (shared with Antigravity). Global: ~/.pi/agent/skills/.
-    result.installedPiSkillPath = isGlobal
-      ? path.join(piRoot, 'skills', 'factory')
-      : path.join(repoRoot, '.agents', 'skills', 'factory');
-    result.installedPiAgentsPath = path.join(piRoot, 'agents');
-    addSkill(result.installedPiSkillPath);
-    steps.push(...planTree(src.piAgents, result.installedPiAgentsPath));
-    steps.push(...planTree(src.piPrompts, path.join(piRoot, 'prompts')));
-    const guardRel = toPosix(
-      path.relative(path.join(piRoot, 'extensions'), path.join(result.installedPiSkillPath, 'scripts', 'factory-guard.mjs'))
-    );
-    steps.push(planText(path.join(piRoot, 'extensions', 'factory-guard.ts'), piGuardExtension(guardRel)));
-  }
+  const installs = harnesses.map((harness) => {
+    const target = harness.install(where);
+    Object.assign(result, target.result);
+    // Harnesses that read skills from the same folder (Antigravity and Pi) share one copy.
+    if (!skillDests.has(target.skill)) {
+      skillDests.add(target.skill);
+      steps.push(...planTree(skillSource, target.skill, { owned: true }));
+    }
+    for (const tree of target.trees) steps.push(...planTree(tree.from, tree.to, { owned: Boolean(tree.owned) }));
+    for (const text of target.texts) steps.push(planText(text.to, text.text));
+    return { harness, skill: target.skill };
+  });
 
   const stamp = Date.now();
   if (!dryRun) applySteps(steps, stamp);
@@ -236,50 +163,19 @@ export function installFactory(options = {}) {
   // Config first, so settings can allow-list the detected commands.
   let config = null;
   if (!isGlobal && (options.initConfig ?? true)) {
-    if (dryRun) result.configWouldBeWritten = path.join(repoRoot, '.factory', 'config.json');
-    else config = setupConfig(repoRoot, options.configOptions || {});
+    if (dryRun) result.configWouldBeWritten = path.join(where.repoRoot, '.factory', 'config.json');
+    else config = setupConfig(where.repoRoot, options.configOptions || {});
   }
 
   const extra = [];
   if (!isGlobal) {
-    const ignore = planGitignore(repoRoot, Boolean(options.trackRuns));
+    const ignore = planGitignore(where.repoRoot, Boolean(options.trackRuns));
     if (ignore) extra.push(ignore);
   }
-
-  const withSettings = options.settings ?? true;
-  if (harnesses.has('claude') && withSettings) {
-    const commandAllow = (config?.components || []).flatMap((c) => [
-      ...Object.values(c.commands || {}).flatMap(commandRules),
-      ...Object.values(c.scoped_commands || {}).flatMap(commandRules),
-    ]);
-    if (isGlobal) {
-      const cli = toPosix(path.join(result.installedClaudeSkillPath, 'scripts', 'factory-state.mjs'));
-      const guard = toPosix(path.join(result.installedClaudeSkillPath, 'scripts', 'factory-guard.mjs'));
-      extra.push(
-        planSettings(path.join(claudeRoot, 'settings.json'), {
-          allow: [`Bash(node "${cli}" *)`, `Bash(node ${cli} *)`, ...GIT_ALLOW],
-          guardCommand: `node "${guard}"`,
-        })
-      );
-    } else {
-      extra.push(
-        planSettings(path.join(claudeRoot, 'settings.json'), {
-          allow: ['Bash(node .claude/skills/factory/scripts/factory-state.mjs *)', ...GIT_ALLOW, ...new Set(commandAllow)],
-          guardCommand: 'node "${CLAUDE_PROJECT_DIR}/.claude/skills/factory/scripts/factory-guard.mjs"',
-        })
-      );
-      // The skill's absolute path is machine-specific, so it goes in the untracked local settings.
-      const cliAbs = toPosix(path.join(result.installedClaudeSkillPath, 'scripts', 'factory-state.mjs'));
-      extra.push(planSettings(path.join(claudeRoot, 'settings.local.json'), { allow: [`Bash(node "${cliAbs}" *)`] }));
+  if (options.settings ?? true) {
+    for (const { harness, skill } of installs) {
+      for (const { to, merge } of harness.settings(where, { skill, config })) extra.push(planJson(to, merge));
     }
-  }
-
-  if (harnesses.has('antigravity') && withSettings) {
-    // Workspace hooks run from the workspace root, so a relative path keeps the file portable.
-    const guard = isGlobal
-      ? `node "${toPosix(path.join(result.installedSkillPath, 'scripts', 'factory-guard.mjs'))}" --harness antigravity`
-      : 'node .agents/skills/factory/scripts/factory-guard.mjs --harness antigravity';
-    extra.push(planAntigravityHooks(path.join(agyRoot, 'hooks.json'), guard));
   }
 
   if (!dryRun) applySteps(extra, stamp);

@@ -4,7 +4,6 @@
   "description": "Read-only reviewer that audits the run's diff against repo conventions, framework and language packs, deep-module architecture, craftsmanship directives, and Fowler code smells. Writes only its review report.",
   "access": "report",
   "claude": {
-    "tools": "Read, Write, Bash, Grep, Glob",
     "model": "sonnet"
   },
   "antigravity": {

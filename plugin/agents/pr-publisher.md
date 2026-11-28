@@ -1,7 +1,7 @@
 ---
 name: pr-publisher
 description: "Finalizes docs (CONTEXT.md / ADRs), runs the final full verification, pushes the run branch, opens or updates the pull/merge request (or writes a local PR document), and writes 05-pr.md."
-tools: Read, Write, Edit, Bash, Grep, Glob
+tools: Read, Write, Edit, MultiEdit, Bash, Grep, Glob
 model: sonnet
 ---
 # Agent System Instructions

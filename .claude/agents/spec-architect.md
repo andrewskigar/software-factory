@@ -1,7 +1,7 @@
 ---
 name: spec-architect
 description: "Turns 01-brief.md into 02-spec.md with explicit test seams chosen for the project type (backend, frontend, CLI, library) and slices the build into vertical tracer-bullet tickets (tickets/NN-<slug>.md), each naming its component."
-tools: Read, Write, Edit, Bash, Grep, Glob
+tools: Read, Write, Edit, MultiEdit, Bash, Grep, Glob
 model: inherit
 ---
 # Agent System Instructions

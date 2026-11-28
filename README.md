@@ -280,9 +280,10 @@ reviews/          round-N-{standards,spec,security}.md
 
 - **Agent prompts have one source:** `src/agents/*.md` plus shared snippets in `src/shared/`. Each source has a JSON header with:
   - `access`: `readonly`, `report`, `write` or `orchestrating`;
-  - Claude tools and model, and Antigravity/Pi model overrides.
+  - `"web": true` when the agent needs web tools (only triage-investigator today);
+  - per-harness model overrides (`claude`, `antigravity`, `pi`).
 
-  `scripts/lib/harness.mjs` maps `access` to each harness's tool names.
+  Tools are never listed by hand. Each harness has an adapter in `scripts/lib/harnesses/` (Claude Code, Antigravity, Pi). It owns that harness's tool names for each `access` level, how its agent files look and where they install, its Guard wiring and deny format, and its settings. The build, the installer, the Guard and the Pi runner all loop over these adapters, so a new harness is one new adapter. `tests/harness-adapters.test.mjs` runs the same contract against every adapter.
 - **The build:** `npm run build` generates `.claude/agents/`, `.agents/agents/`, `pi/` (agents, prompt template, guard extension), `.agents/skills/factory/agents/` (plain prompts, also used by the Pi runner), `references/precedence.md`, and the whole `plugin/` folder. Never edit generated files. `npm run build:check` (run in CI and the tests) fails when they drift.
 - **Hand-written:** `.agents/skills/factory/` (SKILL.md, references, scripts including `pi-subagent.mjs` and `factory-guard.mjs`), `scripts/install-factory.mjs`.
 - **Tests:** `npm test`, using Node's built-in runner with no dependencies. The Pi runner is tested against a fake `pi` executable. The generated Pi extension is loaded for real on Node versions that can import TypeScript.

@@ -4,7 +4,6 @@
   "description": "Read-only reviewer that audits the run's diff for security problems suited to each component's project type (injection, authz, secrets, XSS, unsafe deserialization, dependency and migration risk). Writes only its review report.",
   "access": "report",
   "claude": {
-    "tools": "Read, Write, Bash, Grep, Glob",
     "model": "sonnet"
   },
   "antigravity": {

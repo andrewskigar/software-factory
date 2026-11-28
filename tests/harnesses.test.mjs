@@ -9,9 +9,12 @@ import { pathToFileURL } from 'node:url';
 
 import { renderAll } from '../scripts/build.mjs';
 import { installFactory, parseHarnesses } from '../scripts/install-factory.mjs';
-import { evaluate, normalizeToolCall } from '../.agents/skills/factory/scripts/factory-guard.mjs';
+import { evaluate } from '../.agents/skills/factory/scripts/factory-guard.mjs';
 import { parseArgs, runJobs } from '../.agents/skills/factory/scripts/pi-subagent.mjs';
-import { ANTIGRAVITY_TOOLS, PI_TOOLS, parseFrontmatter } from '../.agents/skills/factory/scripts/lib/harness.mjs';
+import { ACCESS_LEVELS, harnessNamed, parseFrontmatter } from '../.agents/skills/factory/scripts/lib/harnesses/index.mjs';
+
+/** Every tool a harness grants at any Access Level, Web Access included. */
+const everyTool = (name) => ACCESS_LEVELS.flatMap((access) => harnessNamed(name).tools(access, { web: true }));
 import { tmpDir } from './support.mjs';
 
 const SOURCE_ROOT = path.resolve(import.meta.dirname, '..');
@@ -68,12 +71,13 @@ test('Antigravity agents use only documented frontmatter fields and tool names',
   assert.ok(!reviewer.tools.includes('replace_file_content'), 'reviewers cannot edit files');
   const explorer = antigravityFrontmatter(files.get(path.normalize('.agents/agents/interface-explorer/agent.md')));
   assert.ok(!explorer.tools.some((t) => /write|replace|run_command/.test(t)), 'interface-explorer is read-only');
-  for (const table of Object.values(ANTIGRAVITY_TOOLS)) for (const tool of table) assert.ok(DOCUMENTED_ANTIGRAVITY.has(tool), tool);
+  for (const tool of everyTool('antigravity')) assert.ok(DOCUMENTED_ANTIGRAVITY.has(tool), tool);
+  for (const tool of Object.keys(harnessNamed('antigravity').vocabulary)) assert.ok(DOCUMENTED_ANTIGRAVITY.has(tool), tool);
 });
 
 test('Pi outputs: agents with Pi tool names, a /factory prompt template, the guard extension, and a package manifest', () => {
   const files = renderAll();
-  for (const table of Object.values(PI_TOOLS)) for (const tool of table) assert.ok(DOCUMENTED_PI.has(tool), tool);
+  for (const tool of everyTool('pi')) assert.ok(DOCUMENTED_PI.has(tool), tool);
   const reviewer = parseFrontmatter(files.get(path.normalize('pi/agents/security-reviewer.md'))).meta;
   assert.equal(reviewer.tools, 'read, grep, find, ls, bash, write');
   const builder = parseFrontmatter(files.get(path.normalize('pi/agents/slice-builder.md'))).meta;
@@ -175,20 +179,27 @@ test('guard understands Antigravity and Pi tool calls', (t) => {
   fs.mkdirSync(path.join(repo, '.factory'));
   fs.writeFileSync(path.join(repo, '.factory', 'config.json'), JSON.stringify({ base_branch: 'main' }));
 
-  assert.deepEqual(normalizeToolCall({ toolName: 'run_command', args: { CommandLine: 'git push -f', Cwd: repo } }).tool_input.command, 'git push -f');
-  assert.match(evaluate({ tool_name: 'run_command', tool_input: { CommandLine: 'git push origin main' }, cwd: repo }), /base branch/);
-  assert.equal(evaluate({ tool_name: 'run_command', tool_input: { CommandLine: 'go test ./...' }, cwd: repo }), null);
+  const agy = { harness: 'antigravity' };
+  const pi = { harness: 'pi' };
+  assert.deepEqual(
+    (({ action, command, cwd }) => ({ action, command, cwd }))(harnessNamed('antigravity').toolCall({ toolName: 'run_command', args: { CommandLine: 'git push -f', Cwd: repo } })),
+    { action: 'shell', command: 'git push -f', cwd: repo }
+  );
+  assert.match(evaluate({ tool_name: 'run_command', tool_input: { CommandLine: 'git push origin main' }, cwd: repo }, agy), /base branch/);
+  assert.equal(evaluate({ tool_name: 'run_command', tool_input: { CommandLine: 'go test ./...' }, cwd: repo }, agy), null);
   assert.match(
-    evaluate({ tool_name: 'write_to_file', tool_input: { TargetFile: path.join(repo, 'app.py') }, cwd: repo, agent_type: 'spec-reviewer' }),
+    evaluate({ tool_name: 'write_to_file', tool_input: { TargetFile: path.join(repo, 'app.py') }, cwd: repo, agent_type: 'spec-reviewer' }, agy),
     /may only write its report/
   );
 
   const previous = process.env.FACTORY_AGENT;
   process.env.FACTORY_AGENT = 'standards-reviewer';
   t.after(() => (previous === undefined ? delete process.env.FACTORY_AGENT : (process.env.FACTORY_AGENT = previous)));
-  assert.match(evaluate({ tool_name: 'edit', tool_input: { path: 'src/x.ts' }, cwd: repo }), /may only write its report/);
-  assert.match(evaluate({ tool_name: 'bash', tool_input: { command: 'git commit -m x' }, cwd: repo }), /read-only reviewer/);
-  assert.equal(evaluate({ tool_name: 'write', tool_input: { path: '.factory/runs/r/reviews/round-1-standards.md' }, cwd: repo }), null);
+  assert.match(evaluate({ tool_name: 'edit', tool_input: { path: 'src/x.ts' }, cwd: repo }, pi), /may only write its report/);
+  assert.match(evaluate({ tool_name: 'bash', tool_input: { command: 'git commit -m x' }, cwd: repo }, pi), /read-only reviewer/);
+  assert.equal(evaluate({ tool_name: 'write', tool_input: { path: '.factory/runs/r/reviews/round-1-standards.md' }, cwd: repo }, pi), null);
+  // A tool name another harness uses means nothing to Claude Code's adapter.
+  assert.equal(evaluate({ tool_name: 'edit', tool_input: { path: 'src/x.ts' }, cwd: repo }), null);
 });
 
 test('guard reads the base branch through the Factory Config, default included', (t) => {

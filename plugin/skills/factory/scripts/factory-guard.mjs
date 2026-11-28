@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Guard for factory repos, shared by Claude Code (PreToolUse hook), Google Antigravity
 // (PreToolUse hook in hooks.json, run with --harness antigravity) and Pi (factory-guard.ts
-// extension, which imports evaluate()). It blocks:
+// extension, which imports evaluate()). Each harness's adapter turns its tool calls into actions
+// (a shell command, a file edit) and formats the denial; the rules below only see actions. It blocks:
 //  - force pushes, pushes to the base branch, and --no-verify (for every agent);
 //  - file edits outside .factory/runs/*/reviews/ and git history changes by the read-only
 //    reviewer agents (identified by the hook input's `agent_type` in Claude Code, or the
@@ -11,7 +12,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readConfig } from './lib/config.mjs';
-import { parseFrontmatter } from './lib/harness.mjs';
+import { harnessNamed, parseFrontmatter } from './lib/harnesses/index.mjs';
 
 const AGENTS_DIR = fileURLToPath(new URL('../agents/', import.meta.url));
 let readOnlyAgents = null;
@@ -27,37 +28,6 @@ function isReadOnlyAgent(name) {
     }
   }
   return readOnlyAgents.has(name);
-}
-
-const EDIT_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
-
-// Tool names per harness, mapped onto the Claude Code vocabulary evaluate() reasons about.
-const TOOL_ALIASES = {
-  bash: 'Bash',
-  run_command: 'Bash',
-  write: 'Write',
-  edit: 'Edit',
-  write_to_file: 'Write',
-  replace_file_content: 'Edit',
-  multi_replace_file_content: 'MultiEdit',
-};
-
-/**
- * Normalise a tool call from any harness into { tool_name, tool_input: { command, file_path }, cwd, agent_type }.
- * Antigravity's hook payload is only partly documented, so several field spellings are accepted.
- */
-export function normalizeToolCall(raw = {}) {
-  const name = raw.tool_name ?? raw.toolName ?? raw.tool ?? raw.name ?? '';
-  const input = raw.tool_input ?? raw.toolInput ?? raw.input ?? raw.args ?? raw.arguments ?? raw.parameters ?? {};
-  return {
-    tool_name: TOOL_ALIASES[name] || name,
-    tool_input: {
-      command: input.command ?? input.CommandLine ?? input.commandLine ?? input.cmd,
-      file_path: input.file_path ?? input.path ?? input.TargetFile ?? input.targetFile ?? input.AbsolutePath ?? input.notebook_path,
-    },
-    cwd: raw.cwd ?? input.Cwd ?? input.cwd,
-    agent_type: raw.agent_type ?? raw.agentType ?? process.env.FACTORY_AGENT ?? null,
-  };
 }
 
 function findFactoryRoot(startDir) {
@@ -97,21 +67,20 @@ function gitSubcommand(tokens) {
   return { sub: tokens[i], args: tokens.slice(i + 1) };
 }
 
-/** Returns a denial reason, or null to allow. */
-export function evaluate(rawInput, { projectDir } = {}) {
-  const input = normalizeToolCall(rawInput);
-  const agent = input.agent_type || null;
+/** Returns a denial reason, or null to allow. `harness` names the adapter whose payload `rawInput` is. */
+export function evaluate(rawInput, { projectDir, harness = 'claude' } = {}) {
+  const call = harnessNamed(harness).toolCall(rawInput);
+  const agent = call.agent || null;
   const readOnly = Boolean(agent) && isReadOnlyAgent(agent);
-  const toolInput = input.tool_input || {};
-  const isBash = input.tool_name === 'Bash';
+  const isShell = call.action === 'shell';
   // Most calls need no rule at all: skip the filesystem walk for them.
-  if (!readOnly && !(isBash && /\bgit\b/.test(toolInput.command || ''))) return null;
-  const root = findFactoryRoot(projectDir || input.cwd);
+  if (!readOnly && !(isShell && /\bgit\b/.test(call.command || ''))) return null;
+  const root = findFactoryRoot(projectDir || call.cwd);
   if (!root) return null;
 
-  if (isBash) {
+  if (isShell) {
     let baseBranch;
-    for (const tokens of simpleCommands(toolInput.command || '')) {
+    for (const tokens of simpleCommands(call.command || '')) {
       const git = gitSubcommand(tokens);
       if (!git) continue;
       const { sub, args } = git;
@@ -134,9 +103,9 @@ export function evaluate(rawInput, { projectDir } = {}) {
     return null;
   }
 
-  if (EDIT_TOOLS.has(input.tool_name)) {
-    const target = toolInput.file_path || '';
-    const resolved = path.resolve(input.cwd || root, target);
+  if (call.action === 'edit') {
+    const target = call.file || '';
+    const resolved = path.resolve(call.cwd || root, target);
     const rel = path.relative(root, resolved).replace(/\\/g, '/');
     if (!/^\.factory\/runs\/[^/]+\/reviews\/[^/]+$/.test(rel)) {
       return `Factory guard: '${agent}' may only write its report under .factory/runs/<run-id>/reviews/, not '${rel}'.`;
@@ -158,24 +127,13 @@ function main() {
     } catch {
       process.exit(0);
     }
-    const reason = evaluate(input, { projectDir: process.env.CLAUDE_PROJECT_DIR });
     const harnessFlag = process.argv.indexOf('--harness');
-    const harness = harnessFlag >= 0 ? process.argv[harnessFlag + 1] : 'claude';
-    if (reason && harness === 'antigravity') {
-      // Antigravity PreToolUse hooks return a decision object (antigravity.google/docs/hooks).
-      process.stdout.write(JSON.stringify({ decision: 'deny', reason }));
-      process.stderr.write(`${reason}
-`);
-    } else if (reason) {
-      process.stdout.write(
-        JSON.stringify({
-          hookSpecificOutput: {
-            hookEventName: 'PreToolUse',
-            permissionDecision: 'deny',
-            permissionDecisionReason: reason,
-          },
-        })
-      );
+    const harness = harnessNamed(harnessFlag >= 0 ? process.argv[harnessFlag + 1] : 'claude');
+    const reason = evaluate(input, { projectDir: process.env.CLAUDE_PROJECT_DIR, harness: harness.name });
+    if (reason) {
+      const { payload, stderr } = harness.deny(reason);
+      process.stdout.write(JSON.stringify(payload));
+      if (stderr) process.stderr.write(stderr);
     }
     process.exit(0);
   });

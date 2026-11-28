@@ -4,7 +4,6 @@
   "description": "Read-only architectural explorer that designs one deep module interface under a given constraint (Minimal Surface, Composability, or Caller Ergonomics) for spec-architect's Design It Twice step.",
   "access": "readonly",
   "claude": {
-    "tools": "Read, Grep, Glob",
     "model": "sonnet"
   },
   "antigravity": {

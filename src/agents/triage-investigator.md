@@ -3,8 +3,8 @@
   "name": "triage-investigator",
   "description": "Investigates a raw problem statement or issue, verifies or reproduces it, checks for redundancy and prior out-of-scope decisions, and writes the durable 01-brief.md Agent Brief.",
   "access": "orchestrating",
+  "web": true,
   "claude": {
-    "tools": "Read, Write, Edit, Bash, Grep, Glob, WebFetch, WebSearch",
     "model": "sonnet"
   },
   "antigravity": {

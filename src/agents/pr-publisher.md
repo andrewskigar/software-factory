@@ -4,7 +4,6 @@
   "description": "Finalizes docs (CONTEXT.md / ADRs), runs the final full verification, pushes the run branch, opens or updates the pull/merge request (or writes a local PR document), and writes 05-pr.md.",
   "access": "write",
   "claude": {
-    "tools": "Read, Write, Edit, Bash, Grep, Glob",
     "model": "sonnet"
   },
   "antigravity": {

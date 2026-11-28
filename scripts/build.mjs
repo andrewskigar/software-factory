@@ -7,13 +7,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import {
-  ACCESS_LEVELS,
-  PI_PROMPT_TEMPLATE,
-  claudeGuardHook,
-  piGuardExtension,
-  toolsFor,
-} from '../.agents/skills/factory/scripts/lib/harness.mjs';
+import { ACCESS_LEVELS, HARNESSES } from '../.agents/skills/factory/scripts/lib/harnesses/index.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SRC_AGENTS = path.join(REPO_ROOT, 'src', 'agents');
@@ -42,6 +36,11 @@ export function parseAgentSource(filePath) {
   if (!ACCESS_LEVELS.includes(meta.access)) {
     throw new Error(`${filePath}: "access" must be one of ${ACCESS_LEVELS.join(', ')}`);
   }
+  for (const harness of HARNESSES) {
+    if (meta[harness.name]?.tools) {
+      throw new Error(`${filePath}: tools come from "access" (and "web": true), not "${harness.name}.tools"`);
+    }
+  }
   let body = raw.slice(match[0].length);
   body = body.replace(/\{\{include ([\w-]+)\}\}/g, (_m, name) => {
     const snippet = path.join(SRC_SHARED, `${name}.md`);
@@ -53,44 +52,6 @@ export function parseAgentSource(filePath) {
 }
 
 const yamlString = (value) => JSON.stringify(String(value));
-
-function claudeAgent({ meta, body }) {
-  const lines = ['---', `name: ${meta.name}`, `description: ${yamlString(meta.description)}`];
-  if (meta.claude?.tools) lines.push(`tools: ${meta.claude.tools}`);
-  if (meta.claude?.model) lines.push(`model: ${meta.claude.model}`);
-  lines.push('---', '');
-  return `${lines.join('\n')}${body}`;
-}
-
-/** Antigravity subagent file (antigravity.google/docs/subagents), documented fields only. */
-function antigravityAgent({ meta, body }) {
-  const lines = [
-    '---',
-    `name: ${meta.name}`,
-    `description: ${yamlString(meta.description)}`,
-    'tools:',
-    ...toolsFor('antigravity', meta.access).map((t) => `  - ${t}`),
-    'mainAgent: false',
-    'subagent: true',
-    `model: ${meta.antigravity?.model || 'inherit'}`,
-    '---',
-    '',
-  ];
-  return `${lines.join('\n')}${body}`;
-}
-
-/** Agent file for Pi's subagent extension (~/.pi/agent/agents/ or .pi/agents/). */
-function piAgent({ meta, body }) {
-  const lines = [
-    '---',
-    `name: ${meta.name}`,
-    `description: ${yamlString(meta.description)}`,
-    `tools: ${toolsFor('pi', meta.access).join(', ')}`,
-  ];
-  if (meta.pi?.model) lines.push(`model: ${meta.pi.model}`);
-  lines.push('---', '');
-  return `${lines.join('\n')}${body}`;
-}
 
 /** Plain prompt copy inside the skill: the fallback prompt for any harness and the Pi runner's source. */
 function skillPrompt({ meta, body }) {
@@ -120,18 +81,10 @@ export function renderAll() {
 
   files.set(path.join(SKILL_REL, 'references', 'precedence.md'), readLf(path.join(SRC_SHARED, 'precedence.md')));
   for (const agent of sources) {
-    const name = agent.meta.name;
-    files.set(path.join(SKILL_REL, 'agents', `${name}.md`), skillPrompt(agent));
-    files.set(path.join('.claude', 'agents', `${name}.md`), claudeAgent(agent));
-    files.set(path.join('.agents', 'agents', name, 'agent.md'), antigravityAgent(agent));
-    files.set(path.join('plugin', 'agents', `${name}.md`), claudeAgent(agent));
-    files.set(path.join('pi', 'agents', `${name}.md`), piAgent(agent));
+    files.set(path.join(SKILL_REL, 'agents', `${agent.meta.name}.md`), skillPrompt(agent));
+    for (const harness of HARNESSES) for (const out of harness.renderAgent(agent)) files.set(out.path, out.text);
   }
-  files.set(path.join('pi', 'prompts', 'factory.md'), PI_PROMPT_TEMPLATE);
-  files.set(
-    path.join('pi', 'extensions', 'factory-guard.ts'),
-    piGuardExtension('../../.agents/skills/factory/scripts/factory-guard.mjs')
-  );
+  for (const harness of HARNESSES) for (const out of harness.generatedFiles()) files.set(out.path, out.text);
 
   // Plugin skill = the hand-written skill bundle plus the generated files inside it.
   const skillFiles = new Map();
@@ -157,18 +110,6 @@ export function renderAll() {
         description: pkg.description,
         license: pkg.license,
         keywords: ['tdd', 'sdlc', 'subagents', 'code-review', 'php', 'python', 'go', 'typescript'],
-      },
-      null,
-      2
-    ) + '\n'
-  );
-  files.set(
-    path.join('plugin', 'hooks', 'hooks.json'),
-    JSON.stringify(
-      {
-        hooks: {
-          PreToolUse: [claudeGuardHook('node "${CLAUDE_PLUGIN_ROOT}/skills/factory/scripts/factory-guard.mjs"')],
-        },
       },
       null,
       2

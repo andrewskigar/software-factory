@@ -1,7 +1,7 @@
 ---
 name: triage-investigator
 description: "Investigates a raw problem statement or issue, verifies or reproduces it, checks for redundancy and prior out-of-scope decisions, and writes the durable 01-brief.md Agent Brief."
-tools: Read, Write, Edit, Bash, Grep, Glob, WebFetch, WebSearch
+tools: Read, Write, Edit, MultiEdit, Bash, Grep, Glob, WebFetch, WebSearch
 model: sonnet
 ---
 # Agent System Instructions

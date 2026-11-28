@@ -6,8 +6,6 @@ tools:
   - list_dir
   - find_by_name
   - grep_search
-  - search_web
-  - read_url_content
 mainAgent: false
 subagent: true
 model: inherit

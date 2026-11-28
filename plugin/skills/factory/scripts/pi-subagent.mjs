@@ -14,7 +14,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { parseFrontmatter, toolsFor } from './lib/harness.mjs';
+import { harnessNamed, parseFrontmatter } from './lib/harnesses/index.mjs';
 
 const SKILL_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const OUTPUT_TAIL = 6000;
@@ -55,7 +55,7 @@ export function preparePiInvocation(job, options = {}) {
     throw new Error(`Unknown factory agent '${job.agent}'. Known: ${known.join(', ')}.`);
   }
   const { meta, body } = parseFrontmatter(fs.readFileSync(promptPath, 'utf8'));
-  const tools = toolsFor('pi', meta.access || 'write');
+  const tools = harnessNamed('pi').tools(meta.access || 'write');
   const systemFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'factory-pi-')), `${job.agent}.md`);
   fs.writeFileSync(
     systemFile,

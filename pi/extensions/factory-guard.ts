@@ -10,7 +10,7 @@ export default function factoryGuard(pi: any) {
     const cwd = ctx?.cwd ?? process.cwd();
     const reason = evaluate(
       { tool_name: event?.toolName ?? event?.name, tool_input: event?.input ?? {}, cwd },
-      { projectDir: cwd },
+      { projectDir: cwd, harness: "pi" },
     );
     if (reason) return { block: true, reason };
   });
