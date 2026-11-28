@@ -7,6 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { openTickets } from '../.agents/skills/factory/scripts/lib/tickets.mjs';
+import { readBrief, readReviewReport } from '../.agents/skills/factory/scripts/lib/artifacts.mjs';
 import { advanceStage, initRun, resolveRunDir } from '../.agents/skills/factory/scripts/factory-state.mjs';
 import { PASS, tmpDir } from './support.mjs';
 
@@ -33,7 +34,7 @@ function fill(template, samples) {
       const label = line.match(/^\*\*([^*]+):\*\*/)?.[1] ?? line.match(/^- \[ \]/)?.[0] ?? line.match(/^#/)?.[0];
       return line
         .replace(/^(\*\*[^*]+:\*\* )([\w-]+)(?: \| [\w-]+)+$/, '$1$2')
-        .replace(/<([^>]*)>/g, (_, inner) => inner.match(/e\.g\. (`[^`]+`)/)?.[1] ?? samples[`${label}:${inner}`] ?? samples[label] ?? 'x');
+        .replace(/<([^>]*)>/g, (_, inner) => inner.match(/e\.g\. (`[^`]+`)/)?.[1] ?? samples[`${label}:${inner}`] ?? samples[label] ?? samples[inner] ?? 'x');
     })
     .join('\n');
 }
@@ -91,4 +92,79 @@ test("triage-investigator's brief template carries the quick lane into a ticket 
   assert.equal(ticket.seam, '`applyDiscount(cart)`');
   assert.deepEqual(ticket.components, ['backend']);
   assert.deepEqual(ticket.criteria_unchecked, ['rounds 2.345 to 2.34']);
+});
+
+/** Drop the `(or "None")`-style hints a template puts after a placeholder bullet. */
+const dropHints = (md) => md.replace(/[ \t]+\(or "[^"]*"\)$/gm, '');
+
+test("spec-reviewer's report template yields only its Findings, never the verification line", () => {
+  const md = dropHints(
+    fill(promptTemplate('spec-reviewer', '# Spec Review'), {
+      '#:N': '1',
+      'quoted requirement': '"discount caps at 50%"',
+      'what is missing, faulty, untested or out of scope': 'no test covers the cap',
+      'summary; list any baseline-skipped checks': 'all green',
+    })
+  ).replace('**Verdict:** PASS', '**Verdict:** FAIL');
+
+  assert.deepEqual(readReviewReport(md), {
+    verdict: 'FAIL',
+    findings: ['"discount caps at 50%" → no test covers the cap'],
+  });
+});
+
+test("standards-reviewer's report template yields its Hard Violations and Judgement Calls as Findings", () => {
+  const md = dropHints(
+    fill(promptTemplate('standards-reviewer', '# Standards Review'), {
+      '#:N': '1',
+      'file': 'cart.ts',
+      'symbol': 'total',
+      'violation and the rule it breaks': 'money as float breaks the TypeScript pack',
+      'smell and suggested fix': 'long method; extract rounding',
+    })
+  ).replace('**Verdict:** PASS', '**Verdict:** FAIL');
+
+  assert.deepEqual(readReviewReport(md), {
+    verdict: 'FAIL',
+    findings: [
+      '`cart.ts:total` — money as float breaks the TypeScript pack',
+      '`cart.ts:total` — long method; extract rounding',
+    ],
+  });
+});
+
+test("security-reviewer's report template yields its Findings, not its dependency notes", () => {
+  const md = dropHints(
+    fill(promptTemplate('security-reviewer', '# Security Review'), {
+      '#:N': '1',
+      'file': 'OrderController',
+      'symbol': 'show',
+      'risk, how it is reachable, and the fix': 'IDOR via order id; check ownership',
+      'package@version — assessment': 'left-pad@1.3.0 — fine',
+    })
+  ).replace('**Verdict:** PASS', '**Verdict:** FAIL');
+
+  assert.deepEqual(readReviewReport(md), {
+    verdict: 'FAIL',
+    findings: ['`OrderController:show` — IDOR via order id; check ownership'],
+  });
+});
+
+test("triage-investigator's brief template reads back as a complete brief", () => {
+  const md = fill(promptTemplate('triage-investigator', '# Agent Brief'), {
+    Summary: 'Round discounts half-even',
+    Component: 'backend',
+    Seam: '`applyDiscount(cart)`',
+    'what it must do afterwards, including edge cases and error conditions': 'rounds half-even',
+    '- [ ]': 'rounds 2.345 to 2.34',
+  });
+
+  assert.deepEqual(readBrief(md), {
+    status: 'ready-for-agent',
+    summary: 'Round discounts half-even',
+    seam: '`applyDiscount(cart)`',
+    components: ['backend'],
+    criteria: ['rounds 2.345 to 2.34'],
+    missing: [],
+  });
 });

@@ -63,4 +63,4 @@ Write `.factory/runs/<run-id>/reviews/round-<N>-security.md` (under 400 words):
 - <package@version — assessment>   (or "None")
 ```
 
-Set `**Verdict:** FAIL` for any exploitable or high-likelihood issue. Each bullet under a FAIL becomes a remediation criterion, so make every one actionable.
+Set `**Verdict:** FAIL` for any exploitable or high-likelihood issue. Under a FAIL, each bullet in `## Findings` becomes a remediation criterion, so make every one actionable. A FAIL needs at least one Finding; put a risky dependency there too. `## Dependency Changes` is context only.

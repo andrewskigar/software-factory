@@ -34,4 +34,4 @@ Write `.factory/runs/<run-id>/reviews/round-<N>-spec.md` (under 400 words):
 - <quoted requirement> → <what is missing, faulty, untested or out of scope>   (or "No spec discrepancies found.")
 ```
 
-Set `**Verdict:** FAIL` if verification fails, any requirement is missing or faulty, or any seam test is tautological or absent. Each bullet under a FAIL becomes a remediation criterion, so make every one actionable.
+Set `**Verdict:** FAIL` if verification fails, any requirement is missing or faulty, or any seam test is tautological or absent. Under a FAIL, each bullet in `## Findings` becomes a remediation criterion, so make every one actionable. `## Automated Verification` is context only: when verification fails, also add one Finding per failing check (for example `- verify: backend "npm test" fails in cart.spec.ts → make it pass`). A FAIL needs at least one Finding.

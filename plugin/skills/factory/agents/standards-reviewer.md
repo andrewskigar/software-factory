@@ -42,11 +42,13 @@ Write `.factory/runs/<run-id>/reviews/round-<N>-standards.md` (under 400 words):
 
 **Verdict:** PASS | FAIL
 
-## Hard Violations (documented standards, pack or framework rules, craftsmanship directives, seam breaches)
+## Findings
+
+### Hard Violations (documented standards, pack or framework rules, craftsmanship directives, seam breaches)
 - `<file>:<symbol>` — <violation and the rule it breaks>   (or "None")
 
-## Judgement Calls (code smells)
+### Judgement Calls (code smells)
 - `<file>:<symbol>` — <smell and suggested fix>   (or "None")
 ```
 
-Set `**Verdict:** FAIL` if there is any Hard Violation or a severe issue that hurts maintainability, type safety or seam testability. Minor polish keeps PASS. Each bullet under a FAIL becomes a remediation criterion, so make every one actionable.
+Set `**Verdict:** FAIL` if there is any Hard Violation or a severe issue that hurts maintainability, type safety or seam testability. Minor polish keeps PASS. Under a FAIL, each bullet in `## Findings` (both subsections) becomes a remediation criterion, so make every one actionable; write "None" when a subsection is empty.

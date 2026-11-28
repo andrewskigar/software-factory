@@ -4,7 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { readCheckboxes, readField, readList } from './fields.mjs';
+import { readBrief, readReviewReport } from './artifacts.mjs';
 import { openTickets, slugify } from './tickets.mjs';
 
 const gateFailed = (from, to, message) =>
@@ -45,24 +45,24 @@ const close = (event) => ({ kind: 'close', event });
 // ---------------------------------------------------------------------------
 
 /**
- * Quick lane: skip SPEC by deriving a minimal 02-spec.md and a single ticket from the brief.
- * The brief's Acceptance Criteria become the ticket's criteria (unticked).
+ * Quick lane: skip SPEC by deriving a minimal 02-spec.md and a single ticket from a ready brief
+ * (from readBrief). The brief's Acceptance Criteria become the ticket's criteria (unticked).
  */
 function writeQuickLaneSpec(ctx, brief) {
   const fail = (message) => gateFailed('TRIAGE', 'IMPLEMENT, quick lane', message);
-  const criteria = readCheckboxes(brief).all;
-  if (criteria.length === 0) {
-    throw fail(`'01-brief.md' needs at least one '- [ ] <criterion>' acceptance criterion.`);
-  }
   const known = ctx.components;
-  const named = readList(brief, ['Component', 'Components']);
-  const components = named.length > 0 ? named : known.length > 1 ? ['all'] : null;
+  const unnamed = [
+    !brief.seam && `'**Seam:**'`,
+    known.length > 1 && brief.components.length === 0 && `'**Component:**'`,
+  ].filter(Boolean);
+  if (unnamed.length > 0) throw fail(`'01-brief.md' must name its ${unnamed.join(' and ')} for the quick lane.`);
+  const components = brief.components.length > 0 ? brief.components : null;
   const unknown = (components || []).filter((c) => c !== 'all' && !known.includes(c));
   if (unknown.length > 0) {
     throw fail(`brief names unknown component(s) ${unknown.join(', ')} (known: ${known.join(', ')}).`);
   }
-  const seam = readField(brief, 'Seam') || 'The public interface named under Key interfaces in 01-brief.md';
-  const summary = readField(brief, 'Summary') || ctx.state.title;
+  const { seam, criteria } = brief;
+  const summary = brief.summary || ctx.state.title;
 
   fs.writeFileSync(
     path.join(ctx.runDir, '02-spec.md'),
@@ -112,17 +112,16 @@ const TRIAGE = {
 
   gate(ctx) {
     if (!ctx.exists('01-brief.md')) throw gateFailed('TRIAGE', 'SPEC', `'01-brief.md' does not exist.`);
-    const brief = ctx.read('01-brief.md');
-    const status = readField(brief, 'Status') || '';
-    if (/^needs-info/i.test(status)) {
+    const brief = readBrief(ctx.read('01-brief.md'));
+    if (brief.status === 'needs-info') {
       return waitFor(
         'Triage identified open questions (Status: needs-info in 01-brief.md). Grill the user and update 01-brief.md to Status: ready-for-agent.',
         'GATE_PAUSED_NEEDS_INFO'
       );
     }
-    if (/^wontfix/i.test(status)) return close('CLOSED_WONTFIX');
-    if (!/desired behavior/i.test(brief) || !/acceptance criteria/i.test(brief)) {
-      throw gateFailed('TRIAGE', 'SPEC', `'01-brief.md' must include 'Desired behavior' and 'Acceptance criteria'.`);
+    if (brief.status === 'wontfix') return close('CLOSED_WONTFIX');
+    if (brief.missing.length > 0) {
+      throw gateFailed('TRIAGE', 'SPEC', `'01-brief.md' must state: ${brief.missing.join(', ')}`);
     }
     if (ctx.state.lane === 'quick') {
       return moveTo('IMPLEMENT', 'ADVANCE_QUICK_LANE', { ticket: writeQuickLaneSpec(ctx, brief) });
@@ -245,17 +244,10 @@ export function reviewAxes(state) {
 
 const reviewFile = (round, axis) => `reviews/round-${round}-${axis}.md`;
 
-/** A review report's Verdict (PASS | FAIL, or null) and its bulleted findings. */
+/** A Review Report's Verdict and Findings, or `exists: false`. */
 function readReport(ctx, file) {
   if (!ctx.exists(file)) return { file, exists: false, verdict: null, findings: [] };
-  const raw = ctx.read(file);
-  const verdict = (readField(raw, 'Verdict') || '').match(/^(PASS|FAIL)\b/i) || raw.match(/^##\s*Verdict\s*\n+\s*(PASS|FAIL)/im);
-  return {
-    file,
-    exists: true,
-    verdict: verdict ? verdict[1].toUpperCase() : null,
-    findings: [...raw.matchAll(/^\s*-\s+(.+)$/gm)].map((m) => m[1].trim()),
-  };
+  return { file, exists: true, ...readReviewReport(ctx.read(file)) };
 }
 
 const REVIEW = {
@@ -295,6 +287,14 @@ const REVIEW = {
     if (reports.some((r) => !r.verdict)) {
       throw gateFailed('REVIEW', null, `every review file must declare '**Verdict:** PASS' or '**Verdict:** FAIL'.`);
     }
+    const empty = reports.filter((r) => r.verdict === 'FAIL' && r.findings.length === 0);
+    if (empty.length > 0) {
+      throw gateFailed(
+        'REVIEW',
+        null,
+        `${empty.map((r) => `'${r.file}'`).join(', ')} is FAIL but lists no Findings under '## Findings'; each Finding becomes a remediation criterion.`
+      );
+    }
     if (reports.every((r) => r.verdict === 'PASS')) return moveTo('PR', 'REVIEW_PASSED', { round, axes });
 
     const maxRounds = ctx.state.max_review_rounds || 3;
@@ -309,9 +309,7 @@ const REVIEW = {
     // A fresh slice-builder fixes the findings through a Remediation Ticket.
     const failed = reports.filter((r) => r.verdict === 'FAIL');
     const label = (axis) => axis.charAt(0).toUpperCase() + axis.slice(1);
-    const findings = failed.flatMap((r) =>
-      r.findings.filter((f) => !/^(none|n\/a)\b/i.test(f)).map((f) => `[${label(r.axis)}] ${f}`)
-    );
+    const findings = failed.flatMap((r) => r.findings.map((f) => `[${label(r.axis)}] ${f}`));
     const links = reports.map((r) => `[round-${round}-${r.axis}.md](../${r.file})`).join(', ');
     const remediation = ctx.tickets.add({
       slug: `review-round-${round}-fixes`,
@@ -320,7 +318,7 @@ const REVIEW = {
       seam: 'Existing seams from 02-spec.md',
       components: ctx.components.length > 1 ? ['all'] : null,
       testChange: 'not-required — review fixes may be refactors; add a test for any behavioural fix',
-      criteria: findings.length > 0 ? findings : [`Resolve all findings in ${failed.map((r) => r.file).join(' and ')}`],
+      criteria: findings,
     });
     return moveTo('IMPLEMENT', 'REVIEW_FAILED_REMEDIATION_CREATED', {
       round,

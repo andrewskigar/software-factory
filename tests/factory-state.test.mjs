@@ -338,7 +338,7 @@ test('Slice 7: Guardrails — circular dependency detection, unchecked criteria 
 
   fs.writeFileSync(
     path.join(runDir, 'reviews', 'round-1-standards.md'),
-    `# Standards\n**Verdict:** FAIL\n- Smell\n`
+    `# Standards\n**Verdict:** FAIL\n\n## Findings\n- Smell\n`
   );
   fs.writeFileSync(
     path.join(runDir, 'reviews', 'round-1-spec.md'),

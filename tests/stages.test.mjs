@@ -83,8 +83,16 @@ test('the TRIAGE gate refuses a missing brief or one without desired behavior an
   assert.throws(() => advance(runAt(t, {})), /Stage Gate Failed \(TRIAGE -> SPEC\): '01-brief\.md' does not exist/);
   assert.throws(
     () => advance(runAt(t, {}, { '01-brief.md': '**Status:** ready-for-agent\n' })),
-    /must include 'Desired behavior' and 'Acceptance criteria'/
+    /'01-brief\.md' must state: Desired behavior, Acceptance criteria/
   );
+});
+
+test('the TRIAGE gate reads the brief fields, not words anywhere in its text', (t) => {
+  const prose = '**Status:** ready-for-agent\n\nThe desired behavior is unclear; acceptance criteria to follow.\n';
+  assert.throws(() => advance(runAt(t, {}, { '01-brief.md': prose })), /must state: Desired behavior, Acceptance criteria/);
+
+  const noCriteria = '**Desired behavior:** rounds half-even\n**Acceptance criteria:**\n- rounds 2.345 to 2.34\n';
+  assert.throws(() => advance(runAt(t, {}, { '01-brief.md': noCriteria })), /must state: Acceptance criteria$/);
 });
 
 test('the quick lane goes from TRIAGE straight to IMPLEMENT with one ticket built from the brief', (t) => {
@@ -97,6 +105,18 @@ test('the quick lane goes from TRIAGE straight to IMPLEMENT with one ticket buil
   const [ticket] = fs.readdirSync(path.join(run.runDir, 'tickets'));
   assert.equal(ticket, '01-round-discounts-half-even.md');
   assert.equal(next.history.at(-1).ticket, ticket);
+});
+
+test('the quick lane refuses a brief that does not name its Seam, or its Component when there are several', (t) => {
+  const noSeam = BRIEF().replace(/^\*\*Seam:\*\*.*\n/m, '');
+  assert.throws(
+    () => advance(runAt(t, { lane: 'quick' }, { '01-brief.md': noSeam })),
+    /Stage Gate Failed \(TRIAGE -> IMPLEMENT, quick lane\): '01-brief\.md' must name its '\*\*Seam:\*\*' for the quick lane/
+  );
+  assert.throws(
+    () => advance(runAt(t, { lane: 'quick' }, { '01-brief.md': BRIEF() }, ['backend', 'frontend'])),
+    /must name its '\*\*Component:\*\*' for the quick lane/
+  );
 });
 
 test('advance returns a new state and leaves the given one untouched', (t) => {
@@ -263,7 +283,21 @@ test('a failed review round becomes a Remediation Ticket and loops back to IMPLE
   assert.equal(last.remediation_ticket, '02');
   const fix = fs.readFileSync(path.join(run.runDir, 'tickets', '02-review-round-1-fixes.md'), 'utf8');
   assert.match(fix, /^- \[ \] \[Spec\] cap discount at 50%$/m);
-  assert.doesNotMatch(fix, /None of the others/);
+  assert.match(fix, /^- \[ \] \[Spec\] None of the others$/m);
+  assert.doesNotMatch(fix, /\[Standards\]/);
+});
+
+test('the REVIEW gate refuses a FAIL report without Findings', (t) => {
+  const run = runAt(t, { stage: 'REVIEW', review_round: 1 }, {
+    'reviews/round-1-spec.md': '**Verdict:** FAIL\n\n## Automated Verification\n- **verify**: PASS\n\n## Findings\n- None.\n',
+    'reviews/round-1-standards.md': REPORT('PASS'),
+  });
+
+  assert.throws(
+    () => advance(run),
+    /Stage Gate Failed \(REVIEW\): 'reviews\/round-1-spec\.md' is FAIL but lists no Findings under '## Findings'/
+  );
+  assert.deepEqual(fs.readdirSync(path.join(run.runDir, 'tickets')), []);
 });
 
 test('a failed review at the last allowed round blocks the run for a human', (t) => {
